@@ -5,7 +5,11 @@ Firmware ships via **OTA** (app-only bins served by the backend) and the **web f
 This file is the version history reconstructed from commits. Current version:
 `FW_VERSION` in `src/data_sender.h`.
 
-## 1.15 — 2026-11-22 (w testach)
+## 1.16 — 2026-11-29 (w testach)
+
+- **Komendy portu szeregowego także z natywnego USB** (`serial_cmd.cpp`). Na ESP32-C3 i ESP32-S3 build ma `Serial` = UART0 (bez CDC on boot), więc płytki bez układu USB-UART (np. ESP32-C3 SuperMini, XIAO ESP32-S3) pokazywały przez USB tylko baner ROM, a `sensmos.com/my/add/` kończyło się „The node did not answer”. Teraz komendy są czytane z UART0 i z USB-Serial-JTAG (`HWCDCSerial`), odpowiedź idzie na port, z którego przyszła komenda, a baner `[serial] ready` na oba. Płytki z CP2102/CH340 na UART0 bez zmian; bez podłączonego hosta zapis na USB nie blokuje.
+
+## 1.15 — 2026-11-22
 
 - **GPS na płytce** (`gnss.cpp`). Opcjonalny moduł NMEA (NEO-6M/M8N, ATGM336H…) na UART1, domyślnie wyłączony. Włączenie: port szeregowy `{"cmd":"gnss","on":true,"rx":16,"baud":9600}` albo `POST /node/gnss` za PIN-em (`GET /node/gnss` = stan). Po ~1 min stabilnego fixu (≥5 satelitów, HDOP ≤3, w promieniu 200 m) nod wysyła po WS `{"type":"gnss","lat","lon","sats","hdop","stable_s"}` z pozycją przyciętą do 0,01° (~1 km), potem co 30 min. Fix niczego nie przesuwa: serwer tylko porównuje go z pozycją z ustawienia i podnosi poziom pewności lokalizacji (×1,1, z sąsiadem LoRa innego właściciela ×1,5). UART2 zostaje dla Modbus.
 - **Modbus na ESP32-C3: jawnie nieobsługiwany** (`modbus_rtu.cpp`). C3 ma tylko UART0 i UART1 (UART1 = GPS), a Modbus potrzebuje UART2, więc od 1.13 na C3 dawał tylko ciche timeouty. Teraz `POST /node/modbus` z `on`/`bridge` zwraca 400 `{"error":"modbus_unsupported_chip"}`, `GET /node/modbus` ma `"supported":false`, a zapisany włączony config na C3 nie startuje odpytywania ani mostu TCP:502 (jeden LOGW przy starcie). Pozostałe płytki bez zmian.

@@ -22,6 +22,7 @@
  * ustawiony. Bufory na heapie tylko na czas komendy (tryb WiFi nie ma luzu w .bss).
  */
 #include "usb_provision.h"
+#include "serial_cmd.h"   // serial_out(): odpowiedz na port, z ktorego przyszla komenda (UART0 albo natywne USB)
 #include "identity.h"
 #include "ble_config.h"
 #include "wifi_manager.h"
@@ -36,7 +37,7 @@
 static char* s_rounds = nullptr;   // c+r kolejnych rund, zwalniane po usb_sign
 static int   s_rounds_n = 0;
 
-static void out(const char* json) { Serial.printf("[serial] %s\n", json); }
+static void out(const char* json) { serial_out().printf("[serial] %s\n", json); }
 static void err(const char* cmd, const char* msg) {
     char b[112];
     snprintf(b, sizeof(b), "{\"status\":\"error\",\"cmd\":\"%s\",\"msg\":\"%s\"}", cmd, msg);

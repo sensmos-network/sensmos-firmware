@@ -27,5 +27,8 @@
 
 void serial_cmd_init();
 void serial_cmd_tick();
+// Port, z ktorego przyszla ostatnia komenda: UART0 (Serial) albo natywne USB-Serial-JTAG (HWCDCSerial) na C3/S3,
+// gdy build nie ma CDC on boot (plytki typu C3 SuperMini nie maja ukladu USB-UART). Odpowiedzi ida tam, skad przyszla komenda.
+Print& serial_out();
 
 #endif

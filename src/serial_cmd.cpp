@@ -10,8 +10,21 @@
 #include "gnss.h"
 #include <ArduinoJson.h>
 #include <Preferences.h>
+#include <soc/soc_caps.h>
+
+// Natywne USB-Serial-JTAG (C3, S3) jako drugi port komend, gdy Serial = UART0 (build bez CDC on boot). Plytki typu
+// ESP32-C3 SuperMini nie maja ukladu USB-UART: bez tego /my/add/ widzi tylko baner ROM, a komendy nie dochodza.
+// Plytki z CP2102/CH340 na UART0 dzialaja jak dotad (UART0 dalej czytany).
+#if SOC_USB_SERIAL_JTAG_SUPPORTED && ARDUINO_USB_MODE && !ARDUINO_USB_CDC_ON_BOOT
+#define SC_USB_JTAG 1
+static String s_usb_buffer = "";
+#else
+#define SC_USB_JTAG 0
+#endif
 
 static String serial_buffer = "";
+static Stream* s_port = &Serial;
+Print& serial_out() { return *s_port; }
 
 // ── Wyślij odpowiedź przez Serial (odpowiednik BLE notify) ────
 static void serial_respond(const char* status, const char* cmd,
@@ -25,7 +38,7 @@ static void serial_respond(const char* status, const char* cmd,
         snprintf(resp, sizeof(resp),
             "{\"status\":\"%s\",\"cmd\":\"%s\"}", status, cmd);
     }
-    Serial.printf("[serial] %s\n", resp);
+    serial_out().printf("[serial] %s\n", resp);
 }
 
 // ── Handlery komend (każdy dostaje doc + nazwę cmd) ──────────
@@ -41,7 +54,7 @@ static void cmd_set_wifi(JsonDocument& doc, const char* cmd) {
         snprintf(resp, sizeof(resp),
             "{\"status\":\"ok\",\"cmd\":\"set_wifi\",\"ip\":\"%s\"}",
             g_local_ip);
-        Serial.printf("[serial] %s\n", resp);
+        serial_out().printf("[serial] %s\n", resp);
     } else {
         serial_respond("error", cmd, "wifi_failed");
     }
@@ -57,7 +70,7 @@ static void cmd_set_backend(JsonDocument& doc, const char* cmd) {
     prefs.begin("sensmos", false);
     prefs.putString("backend_url", url);
     prefs.end();
-    Serial.printf("[serial] backend: %s\n", g_backend_url);
+    serial_out().printf("[serial] backend: %s\n", g_backend_url);
     serial_respond("ok", cmd);
 }
 
@@ -85,7 +98,7 @@ static void cmd_unregister(JsonDocument& doc, const char* cmd) {
     prefs.remove("owner_addr");
     prefs.end();
     serial_respond("ok", cmd);
-    Serial.println("[serial] node unregistered");
+    serial_out().println("[serial] node unregistered");
 }
 
 static void cmd_get_info(JsonDocument& doc, const char* cmd) {
@@ -106,7 +119,7 @@ static void cmd_get_info(JsonDocument& doc, const char* cmd) {
         g_local_ip,
         g_backend_url, pubkey_hex,
         strlen(g_owner_address) > 0 ? "true" : "false");
-    Serial.printf("[serial] %s\n", resp);
+    serial_out().printf("[serial] %s\n", resp);
 }
 
 static void cmd_get_token(JsonDocument& doc, const char* cmd) {
@@ -114,43 +127,43 @@ static void cmd_get_token(JsonDocument& doc, const char* cmd) {
     snprintf(resp, sizeof(resp),
         "{\"status\":\"ok\",\"cmd\":\"get_token\",\"token\":\"%s\"}",
         g_api_token);
-    Serial.printf("[serial] %s\n", resp);
+    serial_out().printf("[serial] %s\n", resp);
 }
 
 static void cmd_done(JsonDocument& doc, const char* cmd) {
     serial_respond("ok", cmd);
-    Serial.println("[serial] session ended - restarting in 1s");
+    serial_out().println("[serial] session ended - restarting in 1s");
     delay(1000);
     ESP.restart();
 }
 
 static void cmd_factory_reset(JsonDocument& doc, const char* cmd) {
-    Serial.println("[serial] FACTORY RESET...");
+    serial_out().println("[serial] FACTORY RESET...");
     Preferences prefs;
     prefs.begin("sensmos",      false); prefs.clear(); prefs.end();
     prefs.begin("sensmos_wifi", false); prefs.clear(); prefs.end();
     prefs.begin("sensmos_api",  false); prefs.clear(); prefs.end();
-    Serial.println("[serial] NVS cleared. restarting in 3s");
+    serial_out().println("[serial] NVS cleared. restarting in 3s");
     delay(3000);
     ESP.restart();
 }
 
 static void cmd_help(JsonDocument& doc, const char* cmd) {
-    Serial.println("\n[serial] JSON commands (same as BLE):");
-    Serial.println("  {\"cmd\":\"set_wifi\",\"ssid\":\"...\",\"password\":\"...\"}");
-    Serial.println("  {\"cmd\":\"set_backend\",\"url\":\"http://IP:3000/v1\"}");
-    Serial.println("  {\"cmd\":\"set_pin\",\"pin\":\"YourPin\"}");
-    Serial.println("  {\"cmd\":\"unregister\",\"owner\":\"0x...\"}");
-    Serial.println("  {\"cmd\":\"get_info\"}");
-    Serial.println("  {\"cmd\":\"get_token\"}");
-    Serial.println("  {\"cmd\":\"usb_register\"|\"usb_round\"|\"usb_sign\"}  <- USB onboarding");
-    Serial.println("  {\"cmd\":\"factory_reset\"}  <- serial only");
-    Serial.println("  {\"cmd\":\"help\"}            <- serial only\n");
+    serial_out().println("\n[serial] JSON commands (same as BLE):");
+    serial_out().println("  {\"cmd\":\"set_wifi\",\"ssid\":\"...\",\"password\":\"...\"}");
+    serial_out().println("  {\"cmd\":\"set_backend\",\"url\":\"http://IP:3000/v1\"}");
+    serial_out().println("  {\"cmd\":\"set_pin\",\"pin\":\"YourPin\"}");
+    serial_out().println("  {\"cmd\":\"unregister\",\"owner\":\"0x...\"}");
+    serial_out().println("  {\"cmd\":\"get_info\"}");
+    serial_out().println("  {\"cmd\":\"get_token\"}");
+    serial_out().println("  {\"cmd\":\"usb_register\"|\"usb_round\"|\"usb_sign\"}  <- USB onboarding");
+    serial_out().println("  {\"cmd\":\"factory_reset\"}  <- serial only");
+    serial_out().println("  {\"cmd\":\"help\"}            <- serial only\n");
 }
 
 static void cmd_get_message_config(JsonDocument& doc, const char* cmd) {
     String cfg = message_router_get_config_json();
-    Serial.printf("[serial] {\"status\":\"ok\",\"cmd\":\"%s\",%s}\n",
+    serial_out().printf("[serial] {\"status\":\"ok\",\"cmd\":\"%s\",%s}\n",
         cmd, cfg.c_str());
 }
 
@@ -162,7 +175,7 @@ static void cmd_gnss(JsonDocument& doc, const char* cmd) {
         if (err) { serial_respond("error", cmd, err); return; }
     }
     char st[320]; gnss_status_json(st, sizeof(st));
-    Serial.printf("[serial] {\"status\":\"ok\",\"cmd\":\"%s\",\"gnss\":%s}\n", cmd, st);
+    serial_out().printf("[serial] {\"status\":\"ok\",\"cmd\":\"%s\",\"gnss\":%s}\n", cmd, st);
 }
 
 #if LORA_ENABLED
@@ -222,12 +235,12 @@ static const CmdEntry CMD_TABLE[] = {
 static void process_json(String json) {
     JsonDocument doc;
     if (deserializeJson(doc, json)) {
-        Serial.println("[serial] JSON parse error");
+        serial_out().println("[serial] JSON parse error");
         return;
     }
 
     const char* cmd = doc["cmd"];
-    if (!cmd) { Serial.println("[serial] missing 'cmd' field"); return; }
+    if (!cmd) { serial_out().println("[serial] missing 'cmd' field"); return; }
 
     for (const CmdEntry& e : CMD_TABLE) {
         if (strcmp(cmd, e.cmd) == 0) { e.fn(doc, cmd); return; }
@@ -236,20 +249,38 @@ static void process_json(String json) {
 }
 
 void serial_cmd_init() {
-    Serial.println("[serial] ready. type {\"cmd\":\"help\"} for commands.");
+    static const char* banner = "[serial] ready. type {\"cmd\":\"help\"} for commands.";
+#if SC_USB_JTAG
+    // Bez hosta zapis HWCDC nie blokuje (dane ida tylko do bufora); z hostem czeka najwyzej tx_timeout na wolne miejsce.
+    // Bufor 2 KB miesci najdluzsza odpowiedz (usb_register z podpisem), krotki timeout chroni petle glowna.
+    HWCDCSerial.setTxBufferSize(2048);
+    HWCDCSerial.setTxTimeoutMs(20);
+    HWCDCSerial.begin();
+    HWCDCSerial.println(banner);
+#endif
+    Serial.println(banner);
+}
+
+// Linia JSON z jednego portu; komenda odpowiada na port, z ktorego przyszla.
+static void serial_feed(Stream& port, String& buf) {
+    while (port.available()) {
+        char c = port.read();
+        if (c == '\n' || c == '\r') {
+            if (buf.length() > 0) {
+                s_port = &port;
+                process_json(buf);
+                buf = "";
+            }
+        } else {
+            buf += c;
+            if (buf.length() > 512) buf = "";
+        }
+    }
 }
 
 void serial_cmd_tick() {
-    while (Serial.available()) {
-        char c = Serial.read();
-        if (c == '\n' || c == '\r') {
-            if (serial_buffer.length() > 0) {
-                process_json(serial_buffer);
-                serial_buffer = "";
-            }
-        } else {
-            serial_buffer += c;
-            if (serial_buffer.length() > 512) serial_buffer = "";
-        }
-    }
+    serial_feed(Serial, serial_buffer);
+#if SC_USB_JTAG
+    serial_feed(HWCDCSerial, s_usb_buffer);
+#endif
 }

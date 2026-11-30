@@ -16,6 +16,7 @@
 // ESP32-C3 SuperMini nie maja ukladu USB-UART: bez tego /my/add/ widzi tylko baner ROM, a komendy nie dochodza.
 // Plytki z CP2102/CH340 na UART0 dzialaja jak dotad (UART0 dalej czytany).
 #if SOC_USB_SERIAL_JTAG_SUPPORTED && ARDUINO_USB_MODE && !ARDUINO_USB_CDC_ON_BOOT
+#include <HWCDC.h>   // przy CDC_ON_BOOT=0 Arduino.h nie dolacza HWCDC (extern HWCDC HWCDCSerial)
 #define SC_USB_JTAG 1
 static String s_usb_buffer = "";
 #else

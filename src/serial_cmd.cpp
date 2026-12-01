@@ -16,7 +16,9 @@
 // ESP32-C3 SuperMini nie maja ukladu USB-UART: bez tego /my/add/ widzi tylko baner ROM, a komendy nie dochodza.
 // Plytki z CP2102/CH340 na UART0 dzialaja jak dotad (UART0 dalej czytany).
 #if SOC_USB_SERIAL_JTAG_SUPPORTED && ARDUINO_USB_MODE && !ARDUINO_USB_CDC_ON_BOOT
-#include <HWCDC.h>   // przy CDC_ON_BOOT=0 Arduino.h nie dolacza HWCDC (extern HWCDC HWCDCSerial)
+#include <HWCDC.h>
+// Rdzen 3.3.5 tworzy HWCDCSerial tylko przy CDC on boot = 1; tu (CDC on boot = 0) wlasna instancja tej samej klasy.
+static HWCDC s_usbjtag;
 #define SC_USB_JTAG 1
 static String s_usb_buffer = "";
 #else
@@ -254,10 +256,10 @@ void serial_cmd_init() {
 #if SC_USB_JTAG
     // Bez hosta zapis HWCDC nie blokuje (dane ida tylko do bufora); z hostem czeka najwyzej tx_timeout na wolne miejsce.
     // Bufor 2 KB miesci najdluzsza odpowiedz (usb_register z podpisem), krotki timeout chroni petle glowna.
-    HWCDCSerial.setTxBufferSize(2048);
-    HWCDCSerial.setTxTimeoutMs(20);
-    HWCDCSerial.begin();
-    HWCDCSerial.println(banner);
+    s_usbjtag.setTxBufferSize(2048);
+    s_usbjtag.setTxTimeoutMs(20);
+    s_usbjtag.begin();
+    s_usbjtag.println(banner);
 #endif
     Serial.println(banner);
 }
@@ -282,6 +284,6 @@ static void serial_feed(Stream& port, String& buf) {
 void serial_cmd_tick() {
     serial_feed(Serial, serial_buffer);
 #if SC_USB_JTAG
-    serial_feed(HWCDCSerial, s_usb_buffer);
+    serial_feed(s_usbjtag, s_usb_buffer);
 #endif
 }

@@ -98,12 +98,62 @@ static void cn_schedule_next() {
 }
 
 // ── Egzekutory blokujące (tcp/dns/http) — wołane z net_worker (i skryptów) ────
-void cn_probe_tcp(CnJob& j, CnResult& r) {
+// Klienty z przypiętym IP: ignorują nazwę przy connect() (zero ponownego DNS / rebindingu),
+// a zachowują oryginalny host w SNI (TLS) oraz nagłówku Host (HTTPClient).
+namespace {
+class PinnedPlainClient : public WiFiClient {
+    IPAddress _ip;
+public:
+    explicit PinnedPlainClient(IPAddress ip) : _ip(ip) {}
+    using WiFiClient::connect;
+    int connect(const char*, uint16_t port) override { return WiFiClient::connect(_ip, port); }
+    int connect(const char*, uint16_t port, int32_t timeout_ms) override { return WiFiClient::connect(_ip, port, timeout_ms); }
+};
+class PinnedSecureClient : public WiFiClientSecure {
+    IPAddress _ip;
+public:
+    explicit PinnedSecureClient(IPAddress ip) : _ip(ip) {}
+    using WiFiClientSecure::connect;
+    int connect(const char* host, uint16_t port) override {
+        return WiFiClientSecure::connect(_ip, port, host, nullptr, nullptr, nullptr);
+    }
+    int connect(const char* host, uint16_t port, int32_t timeout_ms) override {
+        setConnectionTimeout((uint32_t)timeout_ms);
+        return WiFiClientSecure::connect(_ip, port, host, nullptr, nullptr, nullptr);
+    }
+};
+}
+
+static bool cn_run_http_client(NetworkClient& client, const CnJob& j, int port,
+                               const char* path, int to, bool no_redir,
+                               int& out_code, float& out_ms) {
+    HTTPClient http;
+    if (!http.begin(client, String(j.host), (uint16_t)port, String(path), j.https != 0))
+        return false;
+    http.setReuse(false);
+    http.setConnectTimeout(to);
+    http.setTimeout((uint16_t)to);
+    http.setUserAgent(HTTP_PROBE_UA);                              // widzieć stronę jak browser
+    if (no_redir) {
+        http.setFollowRedirects(HTTPC_DISABLE_FOLLOW_REDIRECTS);   // pinning SSRF: bez auto-przekierowań
+    } else {
+        http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+        http.setRedirectLimit(HTTP_PROBE_REDIRECT_MAX);
+    }
+    unsigned long t0 = millis();
+    out_code = j.http_get ? http.GET() : http.sendRequest("HEAD");
+    out_ms = (float)(millis() - t0);
+    http.end();
+    return true;
+}
+
+void cn_probe_tcp(CnJob& j, CnResult& r, const IPAddress* pinned_ip) {
     if (j.port <= 0) { r.ok = false; r.loss_pct = 100; return; }
     WiFiClient c;
     int to = j.timeout_ms > 0 ? j.timeout_ms : 3000;
     unsigned long t0 = millis();
-    bool ok = c.connect(j.host, (uint16_t)j.port, to);
+    bool ok = pinned_ip ? c.connect(*pinned_ip, (uint16_t)j.port, to)
+                        : c.connect(j.host, (uint16_t)j.port, to);
     float ms = (float)(millis() - t0);
     c.stop();
     r.ok = ok; r.rtt_ms = ok ? ms : 0; r.loss_pct = ok ? 0 : 100;
@@ -116,51 +166,82 @@ void cn_probe_dns(CnJob& j, CnResult& r) {
     float ms = (float)(millis() - t0);
     r.ok = ok; r.rtt_ms = ok ? ms : 0; r.loss_pct = ok ? 0 : 100;
     if (ok) {
-        snprintf(r.resolved_ip, sizeof(r.resolved_ip), "%d.%d.%d.%d", ip[0], ip[1], ip[2], ip[3]);
+        snprintf(r.resolved_ip, sizeof(r.resolved_ip), "%u.%u.%u.%u", ip[0], ip[1], ip[2], ip[3]);
         // MVP: match = prefix (CIDR pełne = przyszłość). Puste expected → match=true.
         r.match = (strlen(j.expected) == 0) ||
                   (strncmp(r.resolved_ip, j.expected, strlen(j.expected)) == 0);
     } else { r.resolved_ip[0] = 0; r.match = false; }
 }
 
-void cn_probe_http(CnJob& j, CnResult& r) {
+void cn_probe_http(CnJob& j, CnResult& r, const IPAddress* pinned_ip, float pre_dns_ms) {
     int port = j.port > 0 ? j.port : (j.https ? 443 : 80);
+    int to   = j.timeout_ms > 0 ? j.timeout_ms : 5000;
+    const char* path = j.path[0] ? j.path : "/";
     // ── Fazy (tylko check-now, j.phases) ──────────────────────────────────────
     // http.GET() mierzy DNS+TCP+TLS+czas_myślenia_serwera w jednej liczbie — jako miara
     // ODLEGŁOŚCI jest bezużyteczna (wolny backend wygląda jak daleki serwer, a HTTPS to
     // ~3-4 RTT, więc mnoży też narzut łącza). Dlatego mierzymy osobno, PRZED GET-em:
-    //   dns_ms — rozwiązanie nazwy (widać zatruty/wolny DNS, np. AdGuard)
-    //   tcp_ms — CZYSTY handshake do znanego IP: dokładnie 1 RTT, zero serwera.
-    //            To jedyna uczciwa linijka — porównywalna z podłogą pingu (też 1 RTT).
-    // IP bierzemy z tej fazy, więc mamy je TEŻ gdy sonda padnie (DNS ok + TCP fail = blok IP).
+    //   dns_ms — czas pojedynczego rozwiązania nazwy (przekazany z net_workera bez re-DNS)
+    //   tcp_ms — CZYSTY handshake do przypiętego IP: dokładnie 1 RTT, zero serwera.
+    // IP bierzemy z fazy DNS, więc mamy je TEŻ gdy sonda padnie (DNS ok + TCP fail = blok IP).
     r.dns_ms = -1; r.tcp_ms = -1;
-    if (j.phases) {
-        IPAddress ip;
+    IPAddress target_ip;
+    bool have_ip = false;
+    if (pinned_ip) {
+        target_ip = *pinned_ip;
+        have_ip = true;
+        if (j.phases) r.dns_ms = pre_dns_ms >= 0.0f ? pre_dns_ms : 0.0f;
+    } else if (j.phases) {
         unsigned long d0 = millis();
-        bool dok = WiFi.hostByName(j.host, ip);
+        bool dok = WiFi.hostByName(j.host, target_ip);
         r.dns_ms = (float)(millis() - d0);
-        if (dok) {
-            snprintf(r.resolved_ip, sizeof(r.resolved_ip), "%d.%d.%d.%d", ip[0], ip[1], ip[2], ip[3]);
-            WiFiClient probe;
-            unsigned long t0 = millis();
-            if (probe.connect(ip, (uint16_t)port, 3000)) r.tcp_ms = (float)(millis() - t0);
-            probe.stop();
-        } else r.resolved_ip[0] = 0;
+        have_ip = dok;
     }
-    char url[180];
-    snprintf(url, sizeof(url), "%s://%s:%d%s",
-             j.https ? "https" : "http", j.host, port, j.path[0] ? j.path : "/");
-    WiFiClientSecure sec;
-    HTTPClient http;
-    if (!http_begin_url(http, sec, String(url))) { r.ok = false; r.loss_pct = 100; return; }
-    http.setTimeout(j.timeout_ms > 0 ? j.timeout_ms : 5000);
-    http.setUserAgent(HTTP_PROBE_UA);                              // widzieć stronę jak browser
-    http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);        // przejdź 301/302 do realnego 200
-    http.setRedirectLimit(HTTP_PROBE_REDIRECT_MAX);
-    unsigned long t0 = millis();
-    int code = j.http_get ? http.GET() : http.sendRequest("HEAD");
-    float ms = (float)(millis() - t0);
-    http.end();
+    if (have_ip) {
+        snprintf(r.resolved_ip, sizeof(r.resolved_ip), "%u.%u.%u.%u",
+                 target_ip[0], target_ip[1], target_ip[2], target_ip[3]);
+    } else {
+        r.resolved_ip[0] = 0;
+    }
+    if (j.phases && have_ip) {
+        WiFiClient probe;
+        unsigned long pt0 = millis();
+        if (probe.connect(target_ip, (uint16_t)port, 3000)) r.tcp_ms = (float)(millis() - pt0);
+        probe.stop();
+    }
+
+    int code = 0;
+    float ms = 0;
+    bool began = false;
+    if (pinned_ip) {
+        if (j.https) {
+            PinnedSecureClient sec(target_ip);
+            sec.setInsecure();
+            sec.setHandshakeTimeout((unsigned long)((to + 999) / 1000));
+            began = cn_run_http_client(sec, j, port, path, to, true, code, ms);
+        } else {
+            PinnedPlainClient plain(target_ip);
+            began = cn_run_http_client(plain, j, port, path, to, true, code, ms);
+        }
+    } else {
+        char url[180];
+        snprintf(url, sizeof(url), "%s://%s:%d%s",
+                 j.https ? "https" : "http", j.host, port, path);
+        WiFiClientSecure sec;
+        HTTPClient http;
+        began = http_begin_url(http, sec, String(url));
+        if (began) {
+            http.setTimeout((uint16_t)to);
+            http.setUserAgent(HTTP_PROBE_UA);
+            http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+            http.setRedirectLimit(HTTP_PROBE_REDIRECT_MAX);
+            unsigned long t0 = millis();
+            code = j.http_get ? http.GET() : http.sendRequest("HEAD");
+            ms = (float)(millis() - t0);
+            http.end();
+        }
+    }
+    if (!began) { r.ok = false; r.loss_pct = 100; return; }
     bool ok = j.expected_status > 0 ? (code == (int)j.expected_status)
                                     : (code >= 200 && code < 400);
     r.ok = ok; r.rtt_ms = ms; r.ttfb_ms = ms; r.status_code = code; r.loss_pct = ok ? 0 : 100;

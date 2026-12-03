@@ -107,24 +107,19 @@ void traceroute_init() {
     tcpip_callback(tr_init_in_tcpip, nullptr);
 }
 
-int traceroute_run(const char* host, TrHop* hops, int max_hops,
-                   uint32_t per_hop_ms, bool* reached) {
+int traceroute_run_ip(const IPAddress& target_ip, TrHop* hops, int max_hops,
+                      uint32_t per_hop_ms, bool* reached) {
     *reached = false;
     s_udp_mode = false;                                // tryb ICMP (współdzielony pcb z UDP-trace)
-    if (!host || !*host || max_hops < 1) return 0;
+    if (max_hops < 1) return 0;
     if (!s_pcb) {
         traceroute_init();
         delay(50);                                     // daj tcpip czas na init
         if (!s_pcb) { LOGW("trace", "no pcb"); return 0; }
     }
 
-    // Rozwiąż cel (IPv4)
     memset(&s_target, 0, sizeof(s_target));
-    if (ipaddr_aton(host, &s_target) == 0) {
-        IPAddress ip;
-        if (!WiFi.hostByName(host, ip)) return 0;
-        IP_ADDR4(&s_target, ip[0], ip[1], ip[2], ip[3]);
-    }
+    IP_ADDR4(&s_target, target_ip[0], target_ip[1], target_ip[2], target_ip[3]);
 
     int n = 0, silent = 0;
     unsigned long t_start = millis();
@@ -149,8 +144,25 @@ int traceroute_run(const char* host, TrHop* hops, int max_hops,
         if (s_got && s_reached) { *reached = true; break; }
         yield();
     }
-    LOGD("trace", "%s: %d hops, reached=%d", host, n, *reached);
+    LOGD("trace", "%u.%u.%u.%u: %d hops, reached=%d",
+         target_ip[0], target_ip[1], target_ip[2], target_ip[3], n, *reached);
     return n;
+}
+
+int traceroute_run(const char* host, TrHop* hops, int max_hops,
+                   uint32_t per_hop_ms, bool* reached) {
+    *reached = false;
+    if (!host || !*host || max_hops < 1) return 0;
+    ip_addr_t tmp; memset(&tmp, 0, sizeof(tmp));
+    IPAddress ip;
+    if (ipaddr_aton(host, &tmp) != 0) {
+        uint32_t u = ip_addr_get_ip4_u32(&tmp);
+        ip = IPAddress((uint8_t)(u & 0xFF), (uint8_t)((u >> 8) & 0xFF),
+                       (uint8_t)((u >> 16) & 0xFF), (uint8_t)((u >> 24) & 0xFF));
+    } else if (!WiFi.hostByName(host, ip)) {
+        return 0;
+    }
+    return traceroute_run_ip(ip, hops, max_hops, per_hop_ms, reached);
 }
 
 // ── Tryb UDP (v0.60): trace PRZEZ wybitą dziurę NAT ──────────────────────────

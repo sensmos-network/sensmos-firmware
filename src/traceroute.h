@@ -1,5 +1,6 @@
 #pragma once
 #include <Arduino.h>
+#include <IPAddress.h>
 
 // Traceroute v2 (v0.37) — ICMP echo z rosnącym TTL na LWIP **raw API**.
 // Poprzednia wersja (v0.8, BSD-sockets, socket+close per trace) ciekła ~3.8KB/trace:
@@ -26,6 +27,9 @@ void traceroute_init();                     // twórz statyczny pcb (wołaj raz,
 // wpisów w hops[]; *reached=true gdy doszło echo-reply od celu.
 int  traceroute_run(const char* host, TrHop* hops, int max_hops,
                     uint32_t per_hop_ms, bool* reached);
+// Wariant z przypiętym zweryfikowanym IPv4 (bez rozwiązywania DNS / ipaddr_aton).
+int  traceroute_run_ip(const IPAddress& target_ip, TrHop* hops, int max_hops,
+                       uint32_t per_hop_ms, bool* reached);
 
 // Punch-trace (v0.60): trace UDP przez wybitą dziurę NAT. Probe = UDP z portu sesji
 // (srcPort) do endpointu peera (host:dstPort) z rosnącym TTL; time-exceeded matchowane po

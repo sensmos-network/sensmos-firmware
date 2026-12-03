@@ -1,5 +1,6 @@
 #pragma once
 #include <ArduinoJson.h>
+#include <IPAddress.h>
 
 // checknet: pomiary jakości internetu sterowane przez BE.
 // Cykl: checknet_run() -> WS check_assign -> BE odsyła check_jobs -> mierzymy ICMP
@@ -51,7 +52,9 @@ struct CnResult {
     float tcp_ms;            // -1 = nie mierzono / connect padł
 };
 
-// Egzekutory blokujące (tcp/dns/http) — współdzielone z monitors.cpp
-void cn_probe_tcp(CnJob& j, CnResult& r);
+// Egzekutory blokujące (tcp/dns/http) — współdzielone z monitors.cpp.
+// Gdy podano pinned_ip (zweryfikowany adres publiczny z net_workera), tcp i http
+// łączą się wprost do niego bez ponownego DNS, a http wyłącza automatyczne przekierowania.
+void cn_probe_tcp(CnJob& j, CnResult& r, const IPAddress* pinned_ip = nullptr);
 void cn_probe_dns(CnJob& j, CnResult& r);
-void cn_probe_http(CnJob& j, CnResult& r);
+void cn_probe_http(CnJob& j, CnResult& r, const IPAddress* pinned_ip = nullptr, float pre_dns_ms = -1.0f);

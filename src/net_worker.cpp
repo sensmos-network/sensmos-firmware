@@ -19,8 +19,10 @@
 #include <HTTPClient.h>
 #include <WiFiClientSecure.h>
 #include <ArduinoJson.h>
+#include <ctype.h>
 #include <math.h>
 #include <esp_task_wdt.h>
+#include <strings.h>
 #include "ping/ping_sock.h"
 #include "lwip/ip_addr.h"
 #include "tunnel.h"   // 0.68: tunnel_active() — przy sesji terminalowej TLS czeka na większy blok (rezerwa tunelu)
@@ -48,10 +50,12 @@ static void w_ok(esp_ping_handle_t h, void*) {
 static void w_to(esp_ping_handle_t, void*) {}
 static void w_end(esp_ping_handle_t, void*) { w_done = true; }
 
-static void nw_probe_icmp(CnJob& j, CnResult& r) {
+static void nw_probe_icmp(CnJob& j, CnResult& r, const IPAddress* pinned_ip) {
     int cnt = j.count > 0 ? j.count : CHECKNET_PING_COUNT;
     ip_addr_t target; memset(&target, 0, sizeof(target));
-    if (ipaddr_aton(j.host, &target) == 0) {
+    if (pinned_ip) {
+        IP_ADDR4(&target, (*pinned_ip)[0], (*pinned_ip)[1], (*pinned_ip)[2], (*pinned_ip)[3]);
+    } else if (ipaddr_aton(j.host, &target) == 0) {
         IPAddress ip;
         if (!WiFi.hostByName(j.host, ip)) { r.ok = false; r.loss_pct = 100; return; }
         IP_ADDR4(&target, ip[0], ip[1], ip[2], ip[3]);
@@ -264,22 +268,134 @@ static void nw_run_scan(NetResult& out) {
     LOGD("net", "wifi scan: %d nets in %lums", n, millis() - t0);
 }
 
-// SSRF guard (operator-side): monitor/checknet od BE NIE może celować w prywatny/
-// zarezerwowany zakres — chroni LAN operatora nawet przy rebindingu DNS (publiczna
-// nazwa → prywatne A). Skrypty (własna integracja HA) i skan są zwolnione.
-static bool nw_target_public(const char* host) {
-    IPAddress r;
-    if (!r.fromString(host)) {                         // nie literal IP → rozwiąż
-        if (!WiFi.hostByName(host, r)) return true;    // brak DNS → i tak padnie normalnie
+// ── Ścisły parser IPv4 + zakresy specjalne (zgodne 1:1 z BE probe_logic.js) ──
+bool nw_parse_ipv4_strict(const char* s, uint8_t out[4]) {
+    if (!s || !*s) return false;
+    const char* p = s;
+    for (int i = 0; i < 4; i++) {
+        if (*p < '0' || *p > '9') return false;
+        if (*p == '0' && p[1] >= '0' && p[1] <= '9') return false;  // zakaz wiodących zer (ósemkowe)
+        unsigned val = 0;
+        int digits = 0;
+        while (*p >= '0' && *p <= '9') {
+            if (++digits > 3) return false;
+            val = val * 10u + (unsigned)(*p - '0');
+            p++;
+        }
+        if (val > 255u) return false;
+        out[i] = (uint8_t)val;
+        if (i < 3) {
+            if (*p != '.') return false;
+            p++;
+        }
     }
-    uint8_t a = r[0], b = r[1];
-    if (a == 10 || a == 127 || a == 0)      return false;
-    if (a == 169 && b == 254)               return false;   // link-local
-    if (a == 172 && b >= 16 && b <= 31)     return false;   // 172.16/12
-    if (a == 192 && b == 168)               return false;   // 192.168/16
-    if (a == 100 && b >= 64 && b <= 127)    return false;   // CGNAT 100.64/10
-    if (a >= 224)                            return false;   // multicast/reserved
+    return *p == '\0';
+}
+
+bool nw_ipv4_is_public(uint8_t a, uint8_t b, uint8_t c, uint8_t d) {
+    (void)d;
+    if (a == 0)                          return false;   // 0.0.0.0/8
+    if (a == 10)                         return false;   // 10.0.0.0/8
+    if (a == 100 && (b & 0xC0) == 64)    return false;   // 100.64.0.0/10 (CGNAT)
+    if (a == 127)                        return false;   // 127.0.0.0/8
+    if (a == 169 && b == 254)            return false;   // 169.254.0.0/16 (link-local)
+    if (a == 172 && (b & 0xF0) == 16)    return false;   // 172.16.0.0/12
+    if (a == 192 && b == 0 && c == 0)    return false;   // 192.0.0.0/24 (IETF protocol)
+    if (a == 192 && b == 0 && c == 2)    return false;   // 192.0.2.0/24 (TEST-NET-1)
+    if (a == 192 && b == 88 && c == 99)  return false;   // 192.88.99.0/24 (6to4 relay)
+    if (a == 192 && b == 168)            return false;   // 192.168.0.0/16
+    if (a == 198 && (b & 0xFE) == 18)    return false;   // 198.18.0.0/15 (benchmark)
+    if (a == 198 && b == 51 && c == 100) return false;   // 198.51.100.0/24 (TEST-NET-2)
+    if (a == 203 && b == 0 && c == 113)  return false;   // 203.0.113.0/24 (TEST-NET-3)
+    if (a >= 224)                        return false;   // 224.0.0.0/4 + 240.0.0.0/4
     return true;
+}
+
+bool nw_ipv4_u32_is_public(uint32_t ip) {
+    return nw_ipv4_is_public((uint8_t)(ip & 0xFF), (uint8_t)((ip >> 8) & 0xFF),
+                             (uint8_t)((ip >> 16) & 0xFF), (uint8_t)((ip >> 24) & 0xFF));
+}
+
+static bool nw_ends_with_ci(const char* s, size_t slen, const char* suf) {
+    size_t flen = strlen(suf);
+    if (slen < flen) return false;
+    return strncasecmp(s + slen - flen, suf, flen) == 0;
+}
+
+bool nw_host_public_syntax(const char* h, bool allow_ip) {
+    if (!h) return false;
+    size_t l = strlen(h);
+    if (l == 0 || l >= 64) return false;
+
+    uint8_t oct[4];
+    if (nw_parse_ipv4_strict(h, oct)) {
+        return allow_ip && nw_ipv4_is_public(oct[0], oct[1], oct[2], oct[3]);
+    }
+
+    if (l < 3) return false;
+    if (!strcasecmp(h, "localhost") ||
+        nw_ends_with_ci(h, l, ".localhost") ||
+        nw_ends_with_ci(h, l, ".local") ||
+        nw_ends_with_ci(h, l, ".internal") ||
+        nw_ends_with_ci(h, l, ".lan")) return false;
+
+    int labels = 0;
+    const char* p = h;
+    const char* last_lbl = h;
+    size_t last_len = 0;
+    while (*p) {
+        const char* start = p;
+        while (*p && *p != '.') {
+            unsigned char c = (unsigned char)*p;
+            if (!(isalnum(c) || c == '-')) return false;
+            p++;
+        }
+        size_t llen = (size_t)(p - start);
+        if (llen == 0 || llen > 63) return false;
+        if (start[0] == '-' || start[llen - 1] == '-') return false;
+        last_lbl = start;
+        last_len = llen;
+        labels++;
+        if (*p == '.') {
+            p++;
+            if (!*p) return false;   // zakaz końcowej kropki
+        }
+    }
+    if (labels < 2) return false;
+
+    // TLD: wyłącznie litery [A-Za-z]{2,} albo punycode xn--... — odcina niekanoniczne IP
+    // typu 0177.0.0.1, 127.1, 0x7f.0.0.1, 192.168.1.999.
+    bool all_alpha = (last_len >= 2);
+    for (size_t i = 0; i < last_len && all_alpha; i++) {
+        if (!isalpha((unsigned char)last_lbl[i])) all_alpha = false;
+    }
+    if (all_alpha) return true;
+    return last_len >= 5 && strncasecmp(last_lbl, "xn--", 4) == 0;
+}
+
+// SSRF guard + jednokrotne rozwiązanie DNS i pinning zweryfikowanego publicznego IPv4.
+// Chroni LAN operatora nawet przy rebindingu DNS (publiczna nazwa → prywatne A).
+enum NwResolveRes : uint8_t { NW_RES_OK = 0, NW_RES_BLOCKED = 1, NW_RES_DNS_FAIL = 2 };
+
+static NwResolveRes nw_resolve_public(const char* host, IPAddress& out_ip, float* out_dns_ms) {
+    if (!host || !*host) return NW_RES_BLOCKED;
+    uint8_t oct[4];
+    if (nw_parse_ipv4_strict(host, oct)) {
+        if (!nw_ipv4_is_public(oct[0], oct[1], oct[2], oct[3])) return NW_RES_BLOCKED;
+        out_ip = IPAddress(oct[0], oct[1], oct[2], oct[3]);
+        if (out_dns_ms) *out_dns_ms = 0.0f;
+        return NW_RES_OK;
+    }
+    if (!nw_host_public_syntax(host, false)) return NW_RES_BLOCKED;
+
+    IPAddress r;
+    unsigned long d0 = millis();
+    bool dok = WiFi.hostByName(host, r);
+    if (out_dns_ms) *out_dns_ms = (float)(millis() - d0);
+    if (!dok) return NW_RES_DNS_FAIL;
+    if (!nw_ipv4_is_public(r[0], r[1], r[2], r[3])) return NW_RES_BLOCKED;
+    out_ip = r;
+    return NW_RES_OK;
 }
 
 // ── Wykonanie jednego joba ────────────────────────────────────
@@ -287,29 +403,58 @@ static void nw_execute(NetJob& j, NetResult& out) {
     memset(&out, 0, sizeof(out));
     out.src = j.src; out.ref_id = j.ref_id; out.ref_idx = j.ref_idx;
     CnResult& r = out.res; r.loss_pct = 100;
+    r.dns_ms = -1; r.tcp_ms = -1;
     const char* k = j.job.kind;
 
-    // SSRF: monitor/checknet nie tyka prywatnych zakresów (icmp/tcp/http łączą się z celem;
-    // dns to test rozwiązywania — zostawiamy). deferred = nie licz jako fail/DOWN.
     // Wyjątek self-diag (v0.59): gateway-ping — jedyny dozwolony prywatny cel to AKTUALNA
-    // brama, porównana z żywym WiFi.gatewayIP() (nie z target_kind — BE tym nie odblokuje
-    // dowolnego prywatnego IP).
-    bool gw_self = (j.src == NW_CHECKNET) && !strcmp(k, "icmp") &&
-                   j.job.host[0] && WiFi.gatewayIP().toString() == j.job.host;
-    if (!gw_self &&
-        (j.src == NW_MONITOR || j.src == NW_CHECKNET) &&
-        (!strcmp(k, "icmp") || !strcmp(k, "tcp") || !strcmp(k, "http")) &&
-        !nw_target_public(j.job.host)) {
-        LOGW("net", "blocked target %s (%s) - private/unresolvable (SSRF guard)", j.job.host, k);
-        r.ok = false;
-        out.blocked = true;
-        // MONITOR: stan TRWALY (zla/wygasla domena, hijack NXDOMAIN na prywatne IP u ISP) — musi
-        // policzyc sie jako FAIL, inaczej monitor wisi w 'unknown' i klient NIE dostaje alertu
-        // dokladnie wtedy, gdy jest mu najbardziej potrzebny.
-        // CHECKNET: zostaje deferred — prywatny peer to blad doboru celu, nie awaria lacza
-        // (liczenie tego jako straty zafalszowaloby statystyki jakosci polaczen).
-        out.deferred = (j.src != NW_MONITOR);
-        return;
+    // brama, porównana bajt po bajcie z żywym WiFi.gatewayIP() (bez alokacji String).
+    IPAddress gw_ip;
+    bool gw_self = false;
+    if (j.src == NW_CHECKNET && !strcmp(k, "icmp") && j.job.host[0]) {
+        gw_ip = WiFi.gatewayIP();
+        uint8_t hoct[4];
+        if ((uint32_t)gw_ip != 0 && nw_parse_ipv4_strict(j.job.host, hoct) &&
+            hoct[0] == gw_ip[0] && hoct[1] == gw_ip[1] && hoct[2] == gw_ip[2] && hoct[3] == gw_ip[3]) {
+            gw_self = true;
+        }
+    }
+
+    // SSRF + pinning: monitor, checknet i check-now (Probe API) rozwiązują nazwę RAZ,
+    // sprawdzają pełny katalog zakresów specjalnych i przekazują przypięty IP do executorów.
+    bool is_conn_probe = !strcmp(k, "icmp") || !strcmp(k, "tcp") || !strcmp(k, "http") || !strcmp(k, "trace");
+    bool need_pin = !gw_self &&
+        (j.src == NW_MONITOR || j.src == NW_CHECKNET || j.src == NW_CHECKNOW) &&
+        is_conn_probe;
+
+    IPAddress pinned_ip;
+    bool has_pinned = false;
+    float pre_dns_ms = -1.0f;
+    if (need_pin) {
+        NwResolveRes rr = nw_resolve_public(j.job.host, pinned_ip, &pre_dns_ms);
+        if (rr == NW_RES_BLOCKED) {
+            LOGW("net", "blocked target %s (%s) - private/special (SSRF guard)", j.job.host, k);
+            r.ok = false;
+            out.blocked = true;
+            // MONITOR i CHECKNOW: od razu stan końcowy (bez ponowki).
+            // CHECKNET: deferred — prywatny peer to błąd doboru celu, nie awaria łącza.
+            out.deferred = (j.src == NW_CHECKNET);
+            return;
+        }
+        if (rr == NW_RES_DNS_FAIL) {
+            // Błąd resolvera zamyka próbę połączenia — brak ponownego DNS w executorach.
+            LOGD("net", "dns failed for %s (%s)", j.job.host, k);
+            r.ok = false;
+            r.loss_pct = 100;
+            if (!strcmp(k, "http") && j.job.phases) r.dns_ms = pre_dns_ms;
+            if (!strcmp(k, "trace")) out.is_trace = true;
+            return;
+        }
+        has_pinned = true;
+        snprintf(r.resolved_ip, sizeof(r.resolved_ip), "%u.%u.%u.%u",
+                 pinned_ip[0], pinned_ip[1], pinned_ip[2], pinned_ip[3]);
+    } else if (gw_self) {
+        pinned_ip = gw_ip;
+        has_pinned = true;
     }
 
     // 0.71: UNIWERSALNA bramka RAM — nie startuj joba, jeśli po jego szczycie zostałoby za mało
@@ -325,18 +470,23 @@ static void nw_execute(NetJob& j, NetResult& out) {
 
     if (!strcmp(k, "trace")) {
         out.is_trace = true;
-        out.hop_n = (int16_t)traceroute_run(j.job.host, out.hops, TR_MAX_HOPS, 1000, &out.reached);
-        r.ok = out.hop_n > 0;
-        // rDNS najgłębszego PUBLICZNEGO hopa → checknet waliduje ccTLD vs kraj peera.
-        // Prywatne/CGNAT pomijamy (10/8, 172.16/12, 192.168/16, 100.64/10, 169.254/16).
-        for (int h = out.hop_n - 1; h >= 0; h--) {
-            uint32_t ip = out.hops[h].ip;
-            if (!ip) continue;
-            uint8_t o1 = ip & 0xFF, o2 = (ip >> 8) & 0xFF;
-            if (o1 == 10 || (o1 == 172 && o2 >= 16 && o2 <= 31) || (o1 == 192 && o2 == 168) ||
-                (o1 == 100 && o2 >= 64 && o2 <= 127) || (o1 == 169 && o2 == 254)) continue;
-            rdns_ptr(ip, out.lh_host, sizeof(out.lh_host), 2000);
-            break;
+        out.hop_n = has_pinned
+            ? (int16_t)traceroute_run_ip(pinned_ip, out.hops, TR_MAX_HOPS, 1000, &out.reached)
+            : (int16_t)traceroute_run(j.job.host, out.hops, TR_MAX_HOPS, 1000, &out.reached);
+        // Trace z samymi pustymi TTL (brak jakiejkolwiek odpowiedzi) nie jest ok.
+        bool any_reply = out.reached;
+        for (int h = 0; h < out.hop_n && !any_reply; h++) {
+            if (out.hops[h].ip != 0) any_reply = true;
+        }
+        r.ok = any_reply;
+        // rDNS najgłębszego PUBLICZNEGO hopa → tylko checknet (walidacja ccTLD vs kraj peera).
+        if (j.src == NW_CHECKNET) {
+            for (int h = out.hop_n - 1; h >= 0; h--) {
+                uint32_t ip = out.hops[h].ip;
+                if (!ip || !nw_ipv4_u32_is_public(ip)) continue;
+                rdns_ptr(ip, out.lh_host, sizeof(out.lh_host), 2000);
+                break;
+            }
         }
         return;
     }
@@ -346,10 +496,24 @@ static void nw_execute(NetJob& j, NetResult& out) {
     if (!strcmp(k, "whook")) { nw_run_webhook(j, out); return; }
     if (!strcmp(k, "scan"))  { nw_run_scan(out);       return; }
     if (!strcmp(k, "wenv"))  { wifi_env_run_scan(out); return; }   // fingerprint WiFi (hashe, wifi_env.cpp)
-    if (!strcmp(k, "http")) { cn_probe_http(j.job, r); return; }   // gate RAM (total+blok) już na górze nw_execute
-    if (!strcmp(k, "tcp"))  { cn_probe_tcp(j.job, r); return; }
-    if (!strcmp(k, "dns"))  { cn_probe_dns(j.job, r); return; }
-    if (!strcmp(k, "icmp")) { nw_probe_icmp(j.job, r); return; }
+    if (!strcmp(k, "http"))  { cn_probe_http(j.job, r, has_pinned ? &pinned_ip : nullptr, pre_dns_ms); return; }
+    if (!strcmp(k, "tcp"))   { cn_probe_tcp(j.job, r, has_pinned ? &pinned_ip : nullptr); return; }
+    if (!strcmp(k, "dns"))   {
+        cn_probe_dns(j.job, r);
+        // Probe API DNS: nie ujawniaj prywatnego/specjalnego IP z domowego resolvera.
+        if (j.src == NW_CHECKNOW && r.ok) {
+            uint8_t oct[4];
+            if (!nw_parse_ipv4_strict(r.resolved_ip, oct) || !nw_ipv4_is_public(oct[0], oct[1], oct[2], oct[3])) {
+                LOGW("net", "blocked dns result %s - private/special IP", j.job.host);
+                r.resolved_ip[0] = 0;
+                r.ok = false;
+                r.loss_pct = 100;
+                out.blocked = true;
+            }
+        }
+        return;
+    }
+    if (!strcmp(k, "icmp"))  { nw_probe_icmp(j.job, r, has_pinned ? &pinned_ip : nullptr); return; }
     // nieznany kind → out.res.ok=false (loss 100)
 }
 

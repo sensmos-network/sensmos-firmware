@@ -54,3 +54,11 @@ uint16_t net_worker_pending();                   // głębokość kolejek hi+lo 
 // poprzedniego wywołania (okno = okres raportowania), wait = EMA czekania w kolejce.
 void     net_worker_stats(uint16_t* wait_ms, uint8_t* busy_pct, uint16_t* depth);
 uint8_t  net_worker_last_busy();   // ostatni policzony busy% (bez resetu okna) — do [health]
+
+// Walidacja celów publicznych (wspólne reguły z BE probe_logic.js):
+// ścisły parser kanonicznego IPv4 (bez wiodących zer, oct/hex, skrótów),
+// filtr zakresów prywatnych/specjalnych oraz walidacja składni nazwy hosta.
+bool     nw_parse_ipv4_strict(const char* s, uint8_t out[4]);
+bool     nw_ipv4_is_public(uint8_t a, uint8_t b, uint8_t c, uint8_t d);
+bool     nw_ipv4_u32_is_public(uint32_t net_order_ip);
+bool     nw_host_public_syntax(const char* host, bool allow_ip = true);

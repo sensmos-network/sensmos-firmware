@@ -5,6 +5,17 @@ Firmware ships via **OTA** (app-only bins served by the backend) and the **web f
 This file is the version history reconstructed from commits. Current version:
 `FW_VERSION` in `src/data_sender.h`.
 
+## 1.17 — 2026-12-03 (w testach)
+
+Wydanie tylko z poprawkami ścieżki OTA i pamięci; bez nowych funkcji.
+
+- **Znacznik `pending` przed przełączeniem slotu** (`ota.cpp`). Wcześniej `Update.end(true)` przełączało slot, a dopiero potem zapisywano `pending` bez sprawdzenia. Teraz zapis jest odczytywany kontrolnie przed `Update.end`. Błąd zapisu zostawia stary slot, błąd `Update.end` usuwa `pending`.
+- **Rollback sprawdzany** (`ota.cpp`). Flagi `pending/pboots` znikają dopiero po udanym `rollBack()`. Porażka zwiększa licznik `rbfail` w NVS i trafia do logu noda, bez restartu. Kolejna próba przy następnym boocie, po 3 porażkach nod zostaje na bieżącym obrazie (dalej przyjmuje OTA).
+- **OTA ma pierwszeństwo przed worem** (`net_worker.cpp`). Przed pobraniem OTA czeka do 30 s na koniec bieżącego joba i wstrzymuje kolejne, potem do 10 s na stertę pod TLS. Bez końca joba OTA nie startuje (BE ponawia). Przy niedoborze sterty próbuje mimo to.
+- **Limity czasu OTA**: handshake TLS 15 s (było 120 s, tyle co watchdog), connect 10 s, łączny limit pobierania 10 min.
+- **Raport checknet bez zapisu poza buforem** (`checknet.cpp`). Obcięte dopisanie zawijało rozmiar w `size_t` i kolejne pisały poza `g_tx_scratch`.
+- **Kolejność klienta TLS i `HTTPClient`** (sondy HTTP, fetch, webhook). `~HTTPClient` wołał `stop()` na zniszczonym kliencie TLS po nieudanym połączeniu.
+
 ## 1.16 — 2026-11-29 (w testach)
 
 - **Komendy portu szeregowego także z natywnego USB** (`serial_cmd.cpp`). Na ESP32-C3 i ESP32-S3 build ma `Serial` = UART0 (bez CDC on boot), więc płytki bez układu USB-UART (np. ESP32-C3 SuperMini, XIAO ESP32-S3) pokazywały przez USB tylko baner ROM, a `sensmos.com/my/add/` kończyło się „The node did not answer”. Teraz komendy są czytane z UART0 i z USB-Serial-JTAG (`HWCDCSerial`), odpowiedź idzie na port, z którego przyszła komenda, a baner `[serial] ready` na oba. Płytki z CP2102/CH340 na UART0 bez zmian; bez podłączonego hosta zapis na USB nie blokuje.

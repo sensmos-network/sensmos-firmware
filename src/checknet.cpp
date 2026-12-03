@@ -447,12 +447,13 @@ void cn_probe_tcp(CnJob& j, CnResult& r, const IPAddress* pinned_ip,
 
 void cn_probe_dns(CnJob& j, CnResult& r, uint32_t budget_ms, bool (*abort_fn)()) {
     IPAddress ip;
+    uint8_t oct[4];
     unsigned long t0 = millis();
     bool ok = nw_resolve_ipv4_bounded(j.host, ip, budget_ms, abort_fn) && nw_ip_to_ipv4(ip, oct);
     float ms = (float)(millis() - t0);
     r.ok = ok; r.rtt_ms = ok ? ms : 0; r.loss_pct = ok ? 0 : 100;
     if (ok) {
-        snprintf(r.resolved_ip, sizeof(r.resolved_ip), "%u.%u.%u.%u", ip[0], ip[1], ip[2], ip[3]);
+        snprintf(r.resolved_ip, sizeof(r.resolved_ip), "%u.%u.%u.%u", oct[0], oct[1], oct[2], oct[3]);
         // MVP: match = prefix (CIDR pełne = przyszłość). Puste expected → match=true.
         r.match = (strlen(j.expected) == 0) ||
                   (strncmp(r.resolved_ip, j.expected, strlen(j.expected)) == 0);
@@ -476,6 +477,7 @@ void cn_probe_http(CnJob& j, CnResult& r, const IPAddress* pinned_ip, float pre_
     r.dns_ms = -1; r.tcp_ms = -1; r.ttfb_ms = -1.0f;
     r.tls_state = CN_TLS_NONE;
     IPAddress target_ip;
+    uint8_t oct[4];
     bool have_ip = false;
     if (pinned_ip) {
         if (!nw_ip_to_ipv4(*pinned_ip, oct)) {
@@ -495,7 +497,7 @@ void cn_probe_http(CnJob& j, CnResult& r, const IPAddress* pinned_ip, float pre_
     }
     if (have_ip) {
         snprintf(r.resolved_ip, sizeof(r.resolved_ip), "%u.%u.%u.%u",
-                 target_ip[0], target_ip[1], target_ip[2], target_ip[3]);
+                 oct[0], oct[1], oct[2], oct[3]);
     } else {
         r.resolved_ip[0] = 0; r.ok = false; r.loss_pct = 100;
         if (abort_fn && abort_fn()) r.status_code = -12;
@@ -790,7 +792,7 @@ void checknet_on_jobs(JsonArray jobs) {
 
     // Gateway-ping (v0.59): +1 lokalny job na końcu cyklu — ICMP do bramy = czysty hop WiFi/LAN.
     IPAddress gw = WiFi.gatewayIP();
-    if ((uint32_t)gw != 0 && g_jobCount <= CHECKNET_MAX_JOBS) {
+    if (gw.type() == IPv4 && (uint32_t)gw != 0 && g_jobCount <= CHECKNET_MAX_JOBS) {
         memset(&nj, 0, sizeof(nj));
         CnJob& job = nj.job;
         strlcpy(job.kind, "icmp", sizeof(job.kind));

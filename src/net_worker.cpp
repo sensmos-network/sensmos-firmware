@@ -57,13 +57,16 @@ static void nw_probe_icmp(CnJob& j, CnResult& r, const IPAddress* pinned_ip) {
     int cnt = j.count > 0 ? j.count : CHECKNET_PING_COUNT;
     if (cnt > 10) cnt = 10;
     ip_addr_t target; memset(&target, 0, sizeof(target));
+    uint8_t oct[4];
     if (pinned_ip) {
-        IP_ADDR4(&target, (*pinned_ip)[0], (*pinned_ip)[1], (*pinned_ip)[2], (*pinned_ip)[3]);
-    } else if (ipaddr_aton(j.host, &target) == 0) {
+        if (!nw_ip_to_ipv4(*pinned_ip, oct)) { r.ok = false; r.loss_pct = 100; return; }
+    } else {
         IPAddress ip;
-        if (!WiFi.hostByName(j.host, ip)) { r.ok = false; r.loss_pct = 100; return; }
-        IP_ADDR4(&target, ip[0], ip[1], ip[2], ip[3]);
+        if (!nw_resolve_ipv4(j.host, ip) || !nw_ip_to_ipv4(ip, oct)) {
+            r.ok = false; r.loss_pct = 100; return;
+        }
     }
+    IP_ADDR4(&target, oct[0], oct[1], oct[2], oct[3]);
     w_recv = 0; w_sum = 0; w_sumsq = 0; w_done = false;
     esp_ping_config_t cfg = ESP_PING_DEFAULT_CONFIG();
     cfg.target_addr = target;
@@ -406,11 +409,11 @@ static NwResolveRes nw_resolve_public(const char* host, IPAddress& out_ip, float
 
     IPAddress r;
     unsigned long d0 = millis();
-    bool dok = WiFi.hostByName(host, r);
+    bool dok = nw_resolve_ipv4(host, r);
     if (out_dns_ms) *out_dns_ms = (float)(millis() - d0);
-    if (!dok) return NW_RES_DNS_FAIL;
-    if (!nw_ipv4_is_public(r[0], r[1], r[2], r[3])) return NW_RES_BLOCKED;
-    out_ip = r;
+    if (!dok || !nw_ip_to_ipv4(r, oct)) return NW_RES_DNS_FAIL;
+    if (!nw_ipv4_is_public(oct[0], oct[1], oct[2], oct[3])) return NW_RES_BLOCKED;
+    out_ip = IPAddress(oct[0], oct[1], oct[2], oct[3]);
     return NW_RES_OK;
 }
 
@@ -429,9 +432,9 @@ static void nw_execute(NetJob& j, NetResult& out) {
     bool gw_self = false;
     if (j.src == NW_CHECKNET && !strcmp(k, "icmp") && j.job.host[0]) {
         gw_ip = WiFi.gatewayIP();
-        uint8_t hoct[4];
-        if ((uint32_t)gw_ip != 0 && nw_parse_ipv4_strict(j.job.host, hoct) &&
-            hoct[0] == gw_ip[0] && hoct[1] == gw_ip[1] && hoct[2] == gw_ip[2] && hoct[3] == gw_ip[3]) {
+        uint8_t hoct[4], gwoct[4];
+        if (nw_ip_to_ipv4(gw_ip, gwoct) && (uint32_t)gw_ip != 0 && nw_parse_ipv4_strict(j.job.host, hoct) &&
+            hoct[0] == gwoct[0] && hoct[1] == gwoct[1] && hoct[2] == gwoct[2] && hoct[3] == gwoct[3]) {
             gw_self = true;
         }
     }
@@ -481,9 +484,16 @@ static void nw_execute(NetJob& j, NetResult& out) {
             if (!strcmp(k, "trace")) out.is_trace = true;
             return;
         }
+        uint8_t poct[4];
+        if (!nw_ip_to_ipv4(pinned_ip, poct)) {
+            r.ok = false;
+            r.loss_pct = 100;
+            if (!strcmp(k, "trace")) out.is_trace = true;
+            return;
+        }
         has_pinned = true;
         snprintf(r.resolved_ip, sizeof(r.resolved_ip), "%u.%u.%u.%u",
-                 pinned_ip[0], pinned_ip[1], pinned_ip[2], pinned_ip[3]);
+                 poct[0], poct[1], poct[2], poct[3]);
     } else if (gw_self) {
         pinned_ip = gw_ip;
         has_pinned = true;

@@ -19,6 +19,7 @@
 #include <HTTPClient.h>
 #include <WiFiClientSecure.h>
 #include <math.h>
+#include <stdarg.h>
 #include <Preferences.h>
 #include <esp_random.h>
 #include "traceroute.h"
@@ -149,8 +150,8 @@ void cn_probe_http(CnJob& j, CnResult& r) {
     char url[180];
     snprintf(url, sizeof(url), "%s://%s:%d%s",
              j.https ? "https" : "http", j.host, port, j.path[0] ? j.path : "/");
-    HTTPClient http;
     WiFiClientSecure sec;
+    HTTPClient http;
     if (!http_begin_url(http, sec, String(url))) { r.ok = false; r.loss_pct = 100; return; }
     http.setTimeout(j.timeout_ms > 0 ? j.timeout_ms : 5000);
     http.setUserAgent(HTTP_PROBE_UA);                              // widzieć stronę jak browser
@@ -176,6 +177,17 @@ static int cn_geo_ok(const char* host, const char* cc) {
     return (t0 == tolower(cc[0]) && t1 == tolower(cc[1])) ? 1 : 0;
 }
 
+// Dopisanie z granicą: po obcięciu n >= cap i każde następne wywołanie nic nie pisze
+// (n += snprintf zawijało sizeof(buf) - n w size_t i pisało poza g_tx_scratch).
+static void cn_appendf(char* buf, size_t cap, size_t& n, const char* fmt, ...) {
+    if (n >= cap) return;
+    va_list ap;
+    va_start(ap, fmt);
+    int r = vsnprintf(buf + n, cap - n, fmt, ap);
+    va_end(ap);
+    n = r < 0 ? cap : n + (size_t)r;
+}
+
 // ── Wyślij wyniki ─────────────────────────────────────────────
 static void cn_send_results() {
     // Współdzielony scratch TX (data_sender.h): batch i checknet budują JSON-y naprzemiennie
@@ -185,52 +197,52 @@ static void cn_send_results() {
     size_t n = 0;
     // Wiadomość `measure` (kontrakt/protokol/measure.md §2): jeden rekord na job; pola rodzaju
     // (HTTP, DNS, trasa) i pozycja celu w "x" — BE przelicza to na wyniki checknetu.
-    n += snprintf(buf + n, sizeof(buf) - n, "{\"type\":\"measure\",\"v\":1,\"m\":[");
+    cn_appendf(buf, sizeof(buf), n, "{\"type\":\"measure\",\"v\":1,\"m\":[");
     for (int i = 0; i < g_jobCount && n < sizeof(buf); i++) {
         CnJob&    j = g_jobs[i];
         CnResult& r = g_res[i];
         bool gw = strcmp(j.target_kind, "gateway") == 0;
-        n += snprintf(buf + n, sizeof(buf) - n,
+        cn_appendf(buf, sizeof(buf), n,
             "%s{\"kind\":\"net.%s\",\"target\":\"%s\",\"tk\":\"%s\",\"ok\":%s",
             i ? "," : "", gw ? "lan" : j.kind, j.host, j.target_kind, r.ok ? "true" : "false");
         if (strcmp(j.kind, "icmp") == 0) {
-            n += snprintf(buf + n, sizeof(buf) - n, ",\"loss\":%.1f,\"n\":%d", r.loss_pct, r.samples);
-            if (r.ok) n += snprintf(buf + n, sizeof(buf) - n, ",\"rtt\":%.1f,\"jit\":%.1f", r.rtt_ms, r.jitter_ms);
+            cn_appendf(buf, sizeof(buf), n, ",\"loss\":%.1f,\"n\":%d", r.loss_pct, r.samples);
+            if (r.ok) cn_appendf(buf, sizeof(buf), n, ",\"rtt\":%.1f,\"jit\":%.1f", r.rtt_ms, r.jitter_ms);
         } else if (r.ok && strcmp(j.kind, "trace") != 0) {
-            n += snprintf(buf + n, sizeof(buf) - n, ",\"rtt\":%.1f", r.rtt_ms);
+            cn_appendf(buf, sizeof(buf), n, ",\"rtt\":%.1f", r.rtt_ms);
         }
-        n += snprintf(buf + n, sizeof(buf) - n, ",\"x\":{\"to_region\":\"%s\",\"to_lat\":\"%s\",\"to_lon\":\"%s\"",
+        cn_appendf(buf, sizeof(buf), n, ",\"x\":{\"to_region\":\"%s\",\"to_lat\":\"%s\",\"to_lon\":\"%s\"",
             j.to_region, j.to_lat, j.to_lon);
         if (strcmp(j.kind, "dns") == 0 && r.ok) {
-            n += snprintf(buf + n, sizeof(buf) - n, ",\"resolved_ip\":\"%s\",\"match\":%s",
+            cn_appendf(buf, sizeof(buf), n, ",\"resolved_ip\":\"%s\",\"match\":%s",
                 r.resolved_ip, r.match ? "true" : "false");
         } else if (strcmp(j.kind, "http") == 0) {
-            n += snprintf(buf + n, sizeof(buf) - n, ",\"status_code\":%d", r.status_code);
-            if (r.ok) n += snprintf(buf + n, sizeof(buf) - n, ",\"ttfb_ms\":%.1f", r.ttfb_ms);
+            cn_appendf(buf, sizeof(buf), n, ",\"status_code\":%d", r.status_code);
+            if (r.ok) cn_appendf(buf, sizeof(buf), n, ",\"ttfb_ms\":%.1f", r.ttfb_ms);
         }
         if (g_tr_job == i) {
             if (g_tr_lh_host[0]) {
                 int gok = cn_geo_ok(g_tr_lh_host, j.to_region);
-                n += snprintf(buf + n, sizeof(buf) - n, ",\"lh_host\":\"%s\"", g_tr_lh_host);
-                if (gok >= 0) n += snprintf(buf + n, sizeof(buf) - n, ",\"geo_ok\":%s", gok ? "true" : "false");
+                cn_appendf(buf, sizeof(buf), n, ",\"lh_host\":\"%s\"", g_tr_lh_host);
+                if (gok >= 0) cn_appendf(buf, sizeof(buf), n, ",\"geo_ok\":%s", gok ? "true" : "false");
             }
-            n += snprintf(buf + n, sizeof(buf) - n, ",\"reached\":%s,\"hops\":[", g_tr_reached ? "true" : "false");
+            cn_appendf(buf, sizeof(buf), n, ",\"reached\":%s,\"hops\":[", g_tr_reached ? "true" : "false");
             bool first = true;
             for (int h = 0; h < g_tr_n && n < sizeof(buf) - 48; h++) {
                 if (g_tr_hops[h].ip == 0) continue;          // timeout — pomijamy (luka w ttl mówi sama)
                 uint32_t a = g_tr_hops[h].ip;                // network order
-                n += snprintf(buf + n, sizeof(buf) - n, "%s{\"ttl\":%d,\"ip\":\"%u.%u.%u.%u\",\"ms\":%.0f}",
+                cn_appendf(buf, sizeof(buf), n, "%s{\"ttl\":%d,\"ip\":\"%u.%u.%u.%u\",\"ms\":%.0f}",
                     first ? "" : ",", g_tr_hops[h].ttl,
                     (unsigned)(a & 0xFF), (unsigned)((a >> 8) & 0xFF),
                     (unsigned)((a >> 16) & 0xFF), (unsigned)((a >> 24) & 0xFF),
                     g_tr_hops[h].ms);
                 first = false;
             }
-            n += snprintf(buf + n, sizeof(buf) - n, "]");
+            cn_appendf(buf, sizeof(buf), n, "]");
         }
-        n += snprintf(buf + n, sizeof(buf) - n, "}}");
+        cn_appendf(buf, sizeof(buf), n, "}}");
     }
-    n += snprintf(buf + n, sizeof(buf) - n, "]}");
+    cn_appendf(buf, sizeof(buf), n, "]}");
     if (n >= sizeof(buf)) { LOGW("cn", "result buffer overflow — skipped"); return; }
     ws_client_send_raw(buf);
     LOGD("cn", "cycle sent: %d jobs (%uB)", g_jobCount, (unsigned)n);

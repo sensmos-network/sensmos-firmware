@@ -25,6 +25,7 @@
 #include <strings.h>
 #include "ping/ping_sock.h"
 #include "lwip/ip_addr.h"
+#include "lwip/sockets.h"
 #include "tunnel.h"   // 0.68: tunnel_active() — przy sesji terminalowej TLS czeka na większy blok (rezerwa tunelu)
 
 static QueueHandle_t s_hiQ = nullptr, s_loQ = nullptr, s_resQ = nullptr;
@@ -50,8 +51,11 @@ static void w_ok(esp_ping_handle_t h, void*) {
 static void w_to(esp_ping_handle_t, void*) {}
 static void w_end(esp_ping_handle_t, void*) { w_done = true; }
 
+static bool nw_is_held() { return __atomic_load_n(&s_hold, __ATOMIC_ACQUIRE); }
+
 static void nw_probe_icmp(CnJob& j, CnResult& r, const IPAddress* pinned_ip) {
     int cnt = j.count > 0 ? j.count : CHECKNET_PING_COUNT;
+    if (cnt > 10) cnt = 10;
     ip_addr_t target; memset(&target, 0, sizeof(target));
     if (pinned_ip) {
         IP_ADDR4(&target, (*pinned_ip)[0], (*pinned_ip)[1], (*pinned_ip)[2], (*pinned_ip)[3]);
@@ -74,8 +78,14 @@ static void nw_probe_icmp(CnJob& j, CnResult& r, const IPAddress* pinned_ip) {
     esp_ping_start(s);
     unsigned long t0 = millis();
     unsigned long budget = (unsigned long)cnt * (CHECKNET_PING_TIMEOUT_MS + CHECKNET_PING_INTERVAL_MS) + 500;
-    while (!w_done && millis() - t0 < budget) vTaskDelay(pdMS_TO_TICKS(20));
+    while (!w_done && !nw_is_held() && millis() - t0 < budget) vTaskDelay(pdMS_TO_TICKS(20));
+    bool held_abort = (!w_done && nw_is_held());
     esp_ping_stop(s); esp_ping_delete_session(s);
+    // 54: przerwanie przez OTA w trakcie pingu unieważnia niekompletne próbki (bez fałszywej straty)
+    if (held_abort) {
+        r.rtt_ms = 0; r.jitter_ms = 0; r.loss_pct = 100; r.samples = 0; r.ok = false;
+        return;
+    }
     int recv = w_recv; r.samples = recv;
     if (recv > 0) {
         float avg = w_sum / recv;
@@ -128,6 +138,7 @@ static bool nw_wait_tls_heap(uint32_t* out_blk) {
     const uint32_t need = MONITORS_HTTP_MIN_HEAP + (tunnel_active() ? TUNNEL_TLS_RESERVE : 0);
     uint32_t blk = ESP.getMaxAllocHeap();
     for (int t = 0; t < 80 && blk < need; t++) {
+        if (nw_is_held()) { if (out_blk) *out_blk = blk; return false; }
         vTaskDelay(pdMS_TO_TICKS(100));
         blk = ESP.getMaxAllocHeap();
     }
@@ -150,17 +161,20 @@ static uint32_t nw_gate_min_free(const char* k) {
     if (!strcmp(k, "trace")) return HEAP_GATE_MED;
     return HEAP_GATE_LIGHT;
 }
-static bool nw_heap_gate(const char* k, uint32_t* out_free, uint32_t* out_blk) {
+static bool nw_heap_gate(const char* k, uint32_t job_t0, uint32_t budget, uint32_t* out_free, uint32_t* out_blk) {
     bool tls = (!strcmp(k, "http") || !strcmp(k, "fetch") || !strcmp(k, "whook"));
     uint32_t need = nw_gate_min_free(k), freeh = 0, blk = 0;
-    for (int t = 0; t < 5; t++) {   // krótki retry (~500ms) — transientne dołki (kończący się TLS) mijają
+    for (int t = 0; t < 25; t++) {  // max ~500 ms, sprawdzanie s_hold co 20 ms (N6)
+        uint32_t elapsed = (uint32_t)(millis() - job_t0);
+        if (nw_is_held() || elapsed >= budget) break;
         freeh = ESP.getFreeHeap(); blk = ESP.getMaxAllocHeap();
         if (freeh >= need && (!tls || blk >= MONITORS_HTTP_MIN_HEAP)) break;
-        vTaskDelay(pdMS_TO_TICKS(100));
+        uint32_t left = budget - elapsed;
+        vTaskDelay(pdMS_TO_TICKS(left < 20u ? left : 20u));
     }
     if (out_free) *out_free = freeh;
     if (out_blk)  *out_blk  = blk;
-    return freeh >= need && (!tls || blk >= MONITORS_HTTP_MIN_HEAP);
+    return !nw_is_held() && freeh >= need && (!tls || blk >= MONITORS_HTTP_MIN_HEAP);
 }
 
 // 0.72: strumieniowy odbiór body z twardym capem. getString() alokował CAŁE body wg
@@ -373,11 +387,13 @@ bool nw_host_public_syntax(const char* h, bool allow_ip) {
     return last_len >= 5 && strncasecmp(last_lbl, "xn--", 4) == 0;
 }
 
-// SSRF guard + jednokrotne rozwiązanie DNS i pinning zweryfikowanego publicznego IPv4.
-// Chroni LAN operatora nawet przy rebindingu DNS (publiczna nazwa → prywatne A).
-enum NwResolveRes : uint8_t { NW_RES_OK = 0, NW_RES_BLOCKED = 1, NW_RES_DNS_FAIL = 2 };
+// SSRF guard + jednokrotne rozwiązanie DNS (ograniczone czasowo i przerywalne na OTA)
+// oraz pinning zweryfikowanego publicznego IPv4.
+enum NwResolveRes : uint8_t { NW_RES_OK = 0, NW_RES_BLOCKED = 1, NW_RES_DNS_FAIL = 2, NW_RES_ABORTED = 3 };
 
-static NwResolveRes nw_resolve_public(const char* host, IPAddress& out_ip, float* out_dns_ms) {
+static NwResolveRes nw_resolve_public(const char* host, IPAddress& out_ip, float* out_dns_ms,
+                                      uint32_t timeout_ms, bool (*abort_fn)()) {
+    if (abort_fn && abort_fn()) return NW_RES_ABORTED;
     if (!host || !*host) return NW_RES_BLOCKED;
     uint8_t oct[4];
     if (nw_parse_ipv4_strict(host, oct)) {
@@ -400,6 +416,7 @@ static NwResolveRes nw_resolve_public(const char* host, IPAddress& out_ip, float
 
 // ── Wykonanie jednego joba ────────────────────────────────────
 static void nw_execute(NetJob& j, NetResult& out) {
+    const unsigned long job_t0 = millis();
     memset(&out, 0, sizeof(out));
     out.src = j.src; out.ref_id = j.ref_id; out.ref_idx = j.ref_idx;
     CnResult& r = out.res; r.loss_pct = 100;
@@ -429,8 +446,23 @@ static void nw_execute(NetJob& j, NetResult& out) {
     IPAddress pinned_ip;
     bool has_pinned = false;
     float pre_dns_ms = -1.0f;
+    uint32_t job_budget = UINT32_MAX;
+    if (!strcmp(k, "http") || !strcmp(k, "tcp") || !strcmp(k, "dns")) {
+        bool tcp = !strcmp(k, "tcp");
+        uint32_t cap = !strcmp(k, "http") ? CN_HTTP_MAX_TIMEOUT_MS : CN_TCP_MAX_TIMEOUT_MS;
+        job_budget = j.job.timeout_ms > 0 ? (uint32_t)j.job.timeout_ms : (tcp ? 3000u : 5000u);
+        if (job_budget > cap) job_budget = cap;
+    }
     if (need_pin) {
-        NwResolveRes rr = nw_resolve_public(j.job.host, pinned_ip, &pre_dns_ms);
+        uint32_t elapsed = (uint32_t)(millis() - job_t0);
+        uint32_t dns_to = elapsed < job_budget ? job_budget - elapsed : 0u;
+        if (dns_to > 3000u) dns_to = 3000u;
+        NwResolveRes rr = nw_resolve_public(j.job.host, pinned_ip, &pre_dns_ms, dns_to, nw_is_held);
+        if (rr == NW_RES_ABORTED) {
+            out.deferred = true;
+            r.ok = false;
+            return;
+        }
         if (rr == NW_RES_BLOCKED) {
             LOGW("net", "blocked target %s (%s) - private/special (SSRF guard)", j.job.host, k);
             r.ok = false;
@@ -461,7 +493,7 @@ static void nw_execute(NetJob& j, NetResult& out) {
     // heapu dla loop()/WebServer (crash 0.70: WebServer `new` na wyczerpanym heapie). Za mało → DEFER.
     {
         uint32_t gf = 0, gb = 0;
-        if (!nw_heap_gate(k, &gf, &gb)) {
+        if (!nw_heap_gate(k, job_t0, job_budget, &gf, &gb)) {
             out.deferred = true; r.ok = false; out.heap_largest = gb;
             LOGW("wor", "DEFER %s %s | heap=%uk blk=%uk < prog", k, j.job.host, gf / 1024, gb / 1024);
             return;
@@ -496,10 +528,27 @@ static void nw_execute(NetJob& j, NetResult& out) {
     if (!strcmp(k, "whook")) { nw_run_webhook(j, out); return; }
     if (!strcmp(k, "scan"))  { nw_run_scan(out);       return; }
     if (!strcmp(k, "wenv"))  { wifi_env_run_scan(out); return; }   // fingerprint WiFi (hashe, wifi_env.cpp)
-    if (!strcmp(k, "http"))  { cn_probe_http(j.job, r, has_pinned ? &pinned_ip : nullptr, pre_dns_ms); return; }
-    if (!strcmp(k, "tcp"))   { cn_probe_tcp(j.job, r, has_pinned ? &pinned_ip : nullptr); return; }
+    if (nw_is_held()) {
+        out.deferred = true;
+        r.ok = false;
+        return;
+    }
+    const uint32_t pre_ms = (uint32_t)(millis() - job_t0);
+
+    if (!strcmp(k, "http")) {
+        cn_probe_http(j.job, r, has_pinned ? &pinned_ip : nullptr, pre_dns_ms,
+                      out.location, sizeof(out.location), pre_ms, nw_is_held);
+        if (nw_is_held() && !r.ok) out.deferred = true;
+        return;
+    }
+    if (!strcmp(k, "tcp")) {
+        cn_probe_tcp(j.job, r, has_pinned ? &pinned_ip : nullptr, pre_ms, nw_is_held);
+        if (nw_is_held() && !r.ok) out.deferred = true;
+        return;
+    }
     if (!strcmp(k, "dns"))   {
-        cn_probe_dns(j.job, r);
+        cn_probe_dns(j.job, r, pre_ms < job_budget ? job_budget - pre_ms : 0u, nw_is_held);
+        if (nw_is_held() && !r.ok) { out.deferred = true; return; }
         // Probe API DNS: nie ujawniaj prywatnego/specjalnego IP z domowego resolvera.
         if (j.src == NW_CHECKNOW && r.ok) {
             uint8_t oct[4];
@@ -513,7 +562,11 @@ static void nw_execute(NetJob& j, NetResult& out) {
         }
         return;
     }
-    if (!strcmp(k, "icmp"))  { nw_probe_icmp(j.job, r, has_pinned ? &pinned_ip : nullptr); return; }
+    if (!strcmp(k, "icmp")) {
+        nw_probe_icmp(j.job, r, has_pinned ? &pinned_ip : nullptr);
+        if (nw_is_held() && !r.ok) out.deferred = true;
+        return;
+    }
     // nieznany kind → out.res.ok=false (loss 100)
 }
 

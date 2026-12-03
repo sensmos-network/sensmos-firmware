@@ -14,22 +14,48 @@
 #include "ws_client.h"
 #include "wifi_manager.h"
 #include "entity_store.h"
-#include "http_internal.h"
 #include <WiFi.h>
-#include <HTTPClient.h>
-#include <WiFiClientSecure.h>
 #include <math.h>
 #include <stdarg.h>
+#include <strings.h>
 #include <Preferences.h>
 #include <esp_random.h>
+#include "lwip/sockets.h"
 #include "traceroute.h"
 #include "tunnel.h"   // 0.68: tunnel_active() — checknet (nieopłacany) usypia na czas sesji terminalowej
 
 // CnJob/CnResult — definicje w checknet.h (współdzielone z net_worker.cpp/monitors.cpp)
 
-static CnJob    g_jobs[CHECKNET_MAX_JOBS + 1];   // +1: lokalny gateway-ping (self-diag WiFi)
-static CnResult g_res[CHECKNET_MAX_JOBS + 1];
-static int      g_jobCount = 0;
+// Metadane joba zachowywane na czas cyklu (pełny CnJob trafia od razu do kolejki net_workera;
+// pola path/expected/port/timeout nie są już potrzebne w checknet po zakolejkowaniu).
+struct CnJobMeta {
+    char kind[6];
+    char host[64];
+    char target_kind[8];
+    char to_region[8];
+    char to_lat[16];
+    char to_lon[16];
+};
+static CnJobMeta g_jobs[CHECKNET_MAX_JOBS + 1];  // +1: lokalny gateway-ping (self-diag WiFi)
+static CnResult  g_res[CHECKNET_MAX_JOBS + 1];
+// 54: propagacja stanów odmowy/odroczenia z net_worker (blocked/deferred) oraz zakończenia joba
+enum CnResFlags : uint8_t {
+    CN_RF_DEFERRED = 0x01,
+    CN_RF_BLOCKED  = 0x02,
+    CN_RF_DONE     = 0x80,
+};
+static uint8_t   g_res_flags[CHECKNET_MAX_JOBS + 1];
+static int       g_jobCount = 0;
+// Przekierowania HTTP 3xx w bieżącym cyklu: jedna współdzielona pula znaków zamiast 128 B
+// w każdym g_res[] i kolejce s_resQ. BE przydziela maks. 2 stałe cele na cykl, więc 256 B
+// mieści dwa pełne nagłówki (2×127 B) lub więcej krótszych naraz.
+#define CN_LOC_POOL_LEN 256
+#define CN_LOC_OFF_NONE     (-1)
+#define CN_LOC_OFF_INVALID  (-2)   // 36: odrzucony/niewiarygodny nagłówek Location (fail-closed)
+#define CN_LOC_UNTRUSTED_SENTINEL "\\untrusted"
+static char      g_loc_pool[CN_LOC_POOL_LEN];
+static uint16_t  g_loc_used = 0;
+static int16_t   g_loc_off[CHECKNET_MAX_JOBS + 1];   // -1 = brak, -2 = niewiarygodny, >=0 = offset w puli
 // trace: wynik w statycznych buforach (BE dostaje hopy), doklejany do joba źródłowego
 static TrHop    g_tr_hops[TR_MAX_HOPS];
 static int      g_tr_n = 0;
@@ -98,71 +124,331 @@ static void cn_schedule_next() {
 }
 
 // ── Egzekutory blokujące (tcp/dns/http) — wołane z net_worker (i skryptów) ────
-// Klienty z przypiętym IP: ignorują nazwę przy connect() (zero ponownego DNS / rebindingu),
-// a zachowują oryginalny host w SNI (TLS) oraz nagłówku Host (HTTPClient).
-namespace {
-class PinnedPlainClient : public WiFiClient {
-    IPAddress _ip;
-public:
-    explicit PinnedPlainClient(IPAddress ip) : _ip(ip) {}
-    using WiFiClient::connect;
-    int connect(const char*, uint16_t port) override { return WiFiClient::connect(_ip, port); }
-    int connect(const char*, uint16_t port, int32_t timeout_ms) override { return WiFiClient::connect(_ip, port, timeout_ms); }
-};
-class PinnedSecureClient : public WiFiClientSecure {
-    IPAddress _ip;
-public:
-    explicit PinnedSecureClient(IPAddress ip) : _ip(ip) {}
-    using WiFiClientSecure::connect;
-    int connect(const char* host, uint16_t port) override {
-        return WiFiClientSecure::connect(_ip, port, host, nullptr, nullptr, nullptr);
-    }
-    int connect(const char* host, uint16_t port, int32_t timeout_ms) override {
-        setConnectionTimeout((uint32_t)timeout_ms);
-        return WiFiClientSecure::connect(_ip, port, host, nullptr, nullptr, nullptr);
-    }
-};
-}
+// Korzystają ze współdzielonego, nieblokującego NwConn (lwIP O_NONBLOCK + mbedTLS + ESP-IDF
+// CA bundle): zero ponownego DNS, twardy łączny termin i przerwanie pod OTA co <= 10/20 ms.
 
-static bool cn_run_http_client(NetworkClient& client, const CnJob& j, int port,
-                               const char* path, int to, bool no_redir,
-                               int& out_code, float& out_ms) {
-    HTTPClient http;
-    if (!http.begin(client, String(j.host), (uint16_t)port, String(path), j.https != 0))
-        return false;
-    http.setReuse(false);
-    http.setConnectTimeout(to);
-    http.setTimeout((uint16_t)to);
-    http.setUserAgent(HTTP_PROBE_UA);                              // widzieć stronę jak browser
-    if (no_redir) {
-        http.setFollowRedirects(HTTPC_DISABLE_FOLLOW_REDIRECTS);   // pinning SSRF: bez auto-przekierowań
-    } else {
-        http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
-        http.setRedirectLimit(HTTP_PROBE_REDIRECT_MAX);
+// 36: ścisła walidacja Location bez usuwania znaków i bez cichego obcinania (fail-closed).
+// Pomija wyłącznie wiodące/końcowe OWS (RFC 9110 §5.5); każdy znak spoza widzialnego
+// ASCII 0x21..0x7E, '"', '\' lub przekroczenie pojemności bufora zwraca false (→ \untrusted).
+static bool cn_validate_location(const char* src, char* dst, size_t cap) {
+    if (!dst || cap == 0) return false;
+    dst[0] = '\0';
+    if (!src || cap < 2) return false;
+
+    const char* start = src;
+    while (*start == ' ' || *start == '\t') start++;
+    size_t len = strlen(start);
+    while (len > 0 && (start[len - 1] == ' ' || start[len - 1] == '\t')) len--;
+    if (len == 0 || len >= cap) return false;
+
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)start[i];
+        if (c < 0x21 || c > 0x7E || c == '"' || c == '\\') {
+            return false;
+        }
     }
-    unsigned long t0 = millis();
-    out_code = j.http_get ? http.GET() : http.sendRequest("HEAD");
-    out_ms = (float)(millis() - t0);
-    http.end();
+
+    memcpy(dst, start, len);
+    dst[len] = '\0';
     return true;
 }
 
-void cn_probe_tcp(CnJob& j, CnResult& r, const IPAddress* pinned_ip) {
+static void cn_loc_reset() {
+    g_loc_used = 0;
+    for (int i = 0; i < CHECKNET_MAX_JOBS + 1; i++) g_loc_off[i] = CN_LOC_OFF_NONE;
+}
+
+static void cn_loc_store(int idx, const char* loc) {
+    if (idx < 0 || idx >= CHECKNET_MAX_JOBS + 1 || !loc || !loc[0]) return;
+    if (loc[0] == '\\') {
+        g_loc_off[idx] = CN_LOC_OFF_INVALID;
+        return;
+    }
+    size_t len = strlen(loc);
+    size_t rem = (g_loc_used < CN_LOC_POOL_LEN) ? (CN_LOC_POOL_LEN - g_loc_used) : 0;
+    // 36: brak obcinania prefiksu w puli — jeśli cały Location się nie mieści, oznacz fail-closed.
+    if (len >= rem) {
+        g_loc_off[idx] = CN_LOC_OFF_INVALID;
+        return;
+    }
+    memcpy(g_loc_pool + g_loc_used, loc, len + 1);
+    g_loc_off[idx] = (int16_t)g_loc_used;
+    g_loc_used += (uint16_t)(len + 1);
+}
+
+static const char* cn_loc_get(int idx) {
+    if (idx < 0 || idx >= CHECKNET_MAX_JOBS + 1) return nullptr;
+    int16_t off = g_loc_off[idx];
+    if (off == CN_LOC_OFF_INVALID) return CN_LOC_UNTRUSTED_SENTINEL;
+    if (off < 0 || off >= (int16_t)g_loc_used) return nullptr;
+    return g_loc_pool + off;
+}
+
+static void cn_save_meta(CnJobMeta& dst, const CnJob& src) {
+    memcpy(dst.kind,        src.kind,        sizeof(dst.kind));
+    memcpy(dst.host,        src.host,        sizeof(dst.host));
+    memcpy(dst.target_kind, src.target_kind, sizeof(dst.target_kind));
+    memcpy(dst.to_region,   src.to_region,   sizeof(dst.to_region));
+    memcpy(dst.to_lat,      src.to_lat,      sizeof(dst.to_lat));
+    memcpy(dst.to_lon,      src.to_lon,      sizeof(dst.to_lon));
+}
+
+// Stałe limity ograniczonego parsera nagłówków HTTP (zero alokacji String na stercie).
+#define CN_HTTP_HDR_LINE_CAP   256
+#define CN_HTTP_MAX_HDR_BYTES  8192
+#define CN_HTTP_MAX_HDR_LINES  64
+#define CN_HTTP_MAX_INTERIM    4
+
+static bool cn_http_token_no_crlf(const char* s) {
+    if (!s || !*s) return false;
+    for (const unsigned char* p = (const unsigned char*)s; *p; p++) {
+        if (*p <= 0x20 || *p >= 0x7F) return false;
+    }
+    return true;
+}
+
+static int cn_parse_http_status_line(const char* line) {
+    if (!line || strncmp(line, "HTTP/1.", 7) != 0) return 0;
+    if (line[7] != '0' && line[7] != '1') return 0;
+    if (line[8] != ' ') return 0;
+    const char* p = line + 9;
+    while (*p == ' ') p++;
+    if (p[0] < '1' || p[0] > '5' || p[1] < '0' || p[1] > '9' || p[2] < '0' || p[2] > '9') return 0;
+    if (p[3] != '\0' && p[3] != ' ') return 0;
+    return (p[0] - '0') * 100 + (p[1] - '0') * 10 + (p[2] - '0');
+}
+
+// Zwraca true, jeśli linia była nagłówkiem Location (także zniekształconym — do detekcji obs-fold).
+static bool cn_handle_http_header_line(const char* line, bool line_overflow,
+                                       bool line_bad_ctl,
+                                       char* out_loc, size_t out_loc_cap,
+                                       bool& loc_seen, bool& loc_rejected) {
+    if (!line || !out_loc || out_loc_cap < 2) return false;
+    const char* colon = strchr(line, ':');
+    if (!colon) {
+        // 36: przepełnienie linii z odstępami przed ':' (dwukropek za 255 B) → fail-closed.
+        if (line_overflow && strncasecmp(line, "Location", 8) == 0 &&
+            (line[8] == ' ' || line[8] == '\t' || line[8] == '\0')) {
+            loc_rejected = true;
+            out_loc[0] = '\0';
+            return true;
+        }
+        return false;
+    }
+    size_t raw_nlen = (size_t)(colon - line);
+    size_t nlen = raw_nlen;
+    while (nlen > 0 && (line[nlen - 1] == ' ' || line[nlen - 1] == '\t')) nlen--;
+    if (nlen != 8 || strncasecmp(line, "Location", 8) != 0) return false;
+
+    // 36: odstęp przed ':' (RFC 9112 §5.1), przepełnienie, NUL/wewnętrzny CR lub duplikat → fail-closed.
+    if (raw_nlen != 8 || line_overflow || line_bad_ctl || loc_seen) {
+        loc_rejected = true;
+        out_loc[0] = '\0';
+        return true;
+    }
+    loc_seen = true;
+    if (loc_rejected) return true;
+
+    if (!cn_validate_location(colon + 1, out_loc, out_loc_cap)) {
+        loc_rejected = true;
+        out_loc[0] = '\0';
+    }
+    return true;
+}
+
+// Bezpośredni, nieblokujący klient HTTP/1.1 nad NwConn (bez WiFiClientSecure i bez HTTPClient):
+// czyta wyłącznie linię statusu i nagłówki do stałego bufora na stosie, obsługuje odpowiedzi
+// pośrednie 1xx (N5), mierzy TTFB w chwili pierwszego bajtu (N7; -1 gdy brak bajtów),
+// weryfikuje certyfikaty HTTPS przez ESP-IDF CA bundle z jawnym rozróżnieniem błędu certyfikatu
+// (-6 + CN_TLS_CERT_ERR, N4), odrzuca zniekształcone/ucięte Location fail-closed (36) oraz
+// przestrzega jednego łącznego terminu z przerwaniem na OTA co <= 10/20 ms (N6).
+static bool cn_run_http_client(const IPAddress& target_ip, const CnJob& j, int port,
+                               const char* path, int to, bool no_redir,
+                               bool (*abort_fn)(),
+                               int& out_code, float& out_ms, float& out_ttfb_ms,
+                               uint8_t& out_tls_state,
+                               char* out_loc, size_t out_loc_cap) {
+    (void)no_redir;
+    out_ttfb_ms = -1.0f;
+    out_tls_state = CN_TLS_NONE;
+    if (out_loc && out_loc_cap > 0) out_loc[0] = '\0';
+    if (to <= 0 || (abort_fn && abort_fn())) {
+        out_code = (abort_fn && abort_fn()) ? -12 : -11;
+        out_ms = 0.0f;
+        return true;
+    }
+    if (!cn_http_token_no_crlf(j.host) || !cn_http_token_no_crlf(path) || path[0] != '/') {
+        return false;
+    }
+
+    char host_hdr[80];
+    bool def_port = j.https ? (port == 443) : (port == 80);
+    int hn = def_port
+        ? snprintf(host_hdr, sizeof(host_hdr), "%s", j.host)
+        : snprintf(host_hdr, sizeof(host_hdr), "%s:%d", j.host, port);
+    if (hn <= 0 || (size_t)hn >= sizeof(host_hdr)) return false;
+
+    char req[384];
+    int rn = snprintf(req, sizeof(req),
+        "%s %s HTTP/1.1\r\n"
+        "Host: %s\r\n"
+        "User-Agent: %s\r\n"
+        "Accept-Encoding: identity\r\n"
+        "Connection: close\r\n\r\n",
+        j.http_get ? "GET" : "HEAD", path, host_hdr, HTTP_PROBE_UA);
+    if (rn <= 0 || (size_t)rn >= sizeof(req)) return false;
+
+    const unsigned long t0 = millis();
+    const uint32_t budget_ms = (uint32_t)to;
+    char line[CN_HTTP_HDR_LINE_CAP];
+    size_t line_len = 0, total_bytes = 0;
+    uint16_t hdr_lines = 0;
+    uint8_t interim_cnt = 0;
+    bool line_overflow = false, line_bad_ctl = false, pending_cr = false, prev_was_loc = false;
+    bool first_line = true, hdr_done = false, loc_seen = false, loc_rejected = false, got_first_byte = false;
+    int status_code = 0;
+    const bool capture_loc = (out_loc != nullptr && out_loc_cap > 1);
+    uint8_t chunk[128];
+
+    NwConn conn;
+    nw_conn_init(conn);
+    if (j.https) nw_ensure_sysclock();
+    if (!nw_conn_open(conn, target_ip, (uint16_t)port, j.host, j.https != 0, j.https != 0,
+                      t0, budget_ms, abort_fn)) {
+        if (conn.aborted)         status_code = -12;
+        else if (conn.cert_error) { status_code = -6; out_tls_state = CN_TLS_CERT_ERR; }
+        else if (conn.timed_out)  status_code = -11;
+        else                      status_code = -1;
+        goto done_hdr;
+    }
+    if (j.https) out_tls_state = CN_TLS_VERIFIED;
+
+    if (!nw_conn_write_all(conn, (const uint8_t*)req, (size_t)rn, t0, budget_ms, abort_fn)) {
+        status_code = conn.aborted ? -12 : (conn.timed_out ? -11 : -2);
+        goto done_hdr;
+    }
+
+    while (!hdr_done) {
+        if (abort_fn && abort_fn()) { status_code = -12; break; }
+        if ((unsigned long)(millis() - t0) >= budget_ms) { status_code = -11; break; }
+        int got = nw_conn_read_some(conn, chunk, sizeof(chunk), t0, budget_ms, abort_fn);
+        if (got < 0) {
+            if (conn.aborted || (abort_fn && abort_fn())) status_code = -12;
+            else if (conn.timed_out)                      status_code = -11;
+            else if (status_code <= 0)                    status_code = -4;
+            break;
+        }
+        if (got == 0) {
+            if (status_code <= 0) status_code = -4;
+            break;
+        }
+        // N7: TTFB rejestrowany wyłącznie w chwili nadejścia pierwszego bajtu odpowiedzi.
+        if (!got_first_byte) {
+            got_first_byte = true;
+            out_ttfb_ms = (float)(millis() - t0);
+        }
+        for (int i = 0; i < got; i++) {
+            if (++total_bytes > CN_HTTP_MAX_HDR_BYTES) {
+                status_code = -11;
+                hdr_done = false;
+                goto done_hdr;
+            }
+            unsigned char uc = chunk[i];
+            if (pending_cr && uc != '\n') { line_bad_ctl = true; pending_cr = false; }
+            if (uc == '\r') { pending_cr = true; continue; }
+            if (uc == '\n') {
+                pending_cr = false;
+                line[line_len] = '\0';
+                if (first_line) {
+                    first_line = false;
+                    status_code = (line_overflow || line_bad_ctl) ? 0 : cn_parse_http_status_line(line);
+                    if (status_code <= 0) { status_code = -5; goto done_hdr; }
+                    prev_was_loc = false;
+                } else if (line_len == 0 && !line_overflow && !line_bad_ctl) {
+                    // N5: odpowiedzi pośrednie 1xx (100/103; bez 101) resetują bieżący blok nagłówków.
+                    if (status_code >= 100 && status_code < 200 && status_code != 101) {
+                        if (++interim_cnt > CN_HTTP_MAX_INTERIM) { status_code = -11; goto done_hdr; }
+                        first_line = true; status_code = 0;
+                        loc_seen = loc_rejected = prev_was_loc = false;
+                        if (capture_loc) out_loc[0] = '\0';
+                    } else {
+                        hdr_done = true;
+                        goto done_hdr;
+                    }
+                } else {
+                    if (++hdr_lines > CN_HTTP_MAX_HDR_LINES) { status_code = -11; goto done_hdr; }
+                    if (line_len > 0 && (line[0] == ' ' || line[0] == '\t')) {
+                        if (prev_was_loc) { loc_rejected = true; if (capture_loc) out_loc[0] = '\0'; }
+                    } else {
+                        prev_was_loc = (capture_loc && status_code >= 300 && status_code < 400)
+                            ? cn_handle_http_header_line(line, line_overflow, line_bad_ctl,
+                                                         out_loc, out_loc_cap, loc_seen, loc_rejected)
+                            : false;
+                    }
+                }
+                line_len = 0; line_overflow = false; line_bad_ctl = false;
+            } else if (uc == 0x00) {
+                line_bad_ctl = true;
+            } else if (line_len + 1 < sizeof(line)) {
+                line[line_len++] = (char)uc;
+            } else {
+                line_overflow = true;
+            }
+        }
+    }
+
+done_hdr:
+    out_ms = (float)(millis() - t0);
+    // N7: bez odebranego bajtu TTFB pozostaje -1.0f (brak fałszywego pomiaru first_byte)
+    if (!got_first_byte) out_ttfb_ms = -1.0f;
+    else if (out_ttfb_ms > out_ms) out_ttfb_ms = out_ms;
+    nw_conn_close(conn);
+    if (!hdr_done || status_code <= 0) {
+        if (capture_loc) out_loc[0] = '\0';
+        out_code = status_code < 0 ? status_code : -4;
+    } else {
+        if (capture_loc) {
+            if (status_code < 300 || status_code >= 400) {
+                out_loc[0] = '\0';
+            } else if (loc_rejected) {
+                // 36: jawny znacznik niewiarygodnego Location — BE (probe_logic.js) odrzuci 3xx
+                // jako untrusted_location zamiast spadać do canonical_fallback.
+                strlcpy(out_loc, CN_LOC_UNTRUSTED_SENTINEL, out_loc_cap);
+            }
+        }
+        out_code = status_code;
+    }
+    return true;
+}
+
+void cn_probe_tcp(CnJob& j, CnResult& r, const IPAddress* pinned_ip,
+                  uint32_t pre_elapsed_ms, bool (*abort_fn)()) {
     if (j.port <= 0) { r.ok = false; r.loss_pct = 100; return; }
-    WiFiClient c;
+    if (pinned_ip && pinned_ip->type() != IPv4) { r.ok = false; r.loss_pct = 100; return; }
     int to = j.timeout_ms > 0 ? j.timeout_ms : 3000;
-    unsigned long t0 = millis();
-    bool ok = pinned_ip ? c.connect(*pinned_ip, (uint16_t)j.port, to)
-                        : c.connect(j.host, (uint16_t)j.port, to);
+    if (to > CN_TCP_MAX_TIMEOUT_MS) to = CN_TCP_MAX_TIMEOUT_MS;
+    if ((abort_fn && abort_fn()) || pre_elapsed_ms >= (uint32_t)to) {
+        r.ok = false; r.loss_pct = 100; return;
+    }
+    const unsigned long t0 = millis();
+    const uint32_t rem = (uint32_t)(to - (int)pre_elapsed_ms);
+    IPAddress target_ip;
+    if (pinned_ip) {
+        target_ip = *pinned_ip;
+    } else if (!nw_resolve_ipv4_bounded(j.host, target_ip, rem, abort_fn)) {
+        r.ok = false; r.rtt_ms = 0; r.loss_pct = 100; return;
+    }
+    int sock = nw_tcp_connect_bounded(target_ip, (uint16_t)j.port, t0, rem, abort_fn);
     float ms = (float)(millis() - t0);
-    c.stop();
+    bool ok = (sock >= 0);
+    if (sock >= 0) lwip_close(sock);
     r.ok = ok; r.rtt_ms = ok ? ms : 0; r.loss_pct = ok ? 0 : 100;
 }
 
-void cn_probe_dns(CnJob& j, CnResult& r) {
+void cn_probe_dns(CnJob& j, CnResult& r, uint32_t budget_ms, bool (*abort_fn)()) {
     IPAddress ip;
     unsigned long t0 = millis();
-    bool ok = WiFi.hostByName(j.host, ip);
+    bool ok = nw_resolve_ipv4_bounded(j.host, ip, budget_ms, abort_fn) && nw_ip_to_ipv4(ip, oct);
     float ms = (float)(millis() - t0);
     r.ok = ok; r.rtt_ms = ok ? ms : 0; r.loss_pct = ok ? 0 : 100;
     if (ok) {
@@ -173,78 +459,81 @@ void cn_probe_dns(CnJob& j, CnResult& r) {
     } else { r.resolved_ip[0] = 0; r.match = false; }
 }
 
-void cn_probe_http(CnJob& j, CnResult& r, const IPAddress* pinned_ip, float pre_dns_ms) {
+static int cn_rem_budget_ms(int total_to, uint32_t pre_elapsed_ms, unsigned long probe_t0) {
+    uint32_t used = pre_elapsed_ms + (uint32_t)(millis() - probe_t0);
+    return used < (uint32_t)total_to ? (int)((uint32_t)total_to - used) : 0;
+}
+
+void cn_probe_http(CnJob& j, CnResult& r, const IPAddress* pinned_ip, float pre_dns_ms,
+                   char* out_location, size_t out_location_cap,
+                   uint32_t pre_elapsed_ms, bool (*abort_fn)()) {
+    if (out_location && out_location_cap > 0) out_location[0] = '\0';
     int port = j.port > 0 ? j.port : (j.https ? 443 : 80);
-    int to   = j.timeout_ms > 0 ? j.timeout_ms : 5000;
+    int total_to = j.timeout_ms > 0 ? j.timeout_ms : 5000;
+    if (total_to > CN_HTTP_MAX_TIMEOUT_MS) total_to = CN_HTTP_MAX_TIMEOUT_MS;
     const char* path = j.path[0] ? j.path : "/";
-    // ── Fazy (tylko check-now, j.phases) ──────────────────────────────────────
-    // http.GET() mierzy DNS+TCP+TLS+czas_myślenia_serwera w jednej liczbie — jako miara
-    // ODLEGŁOŚCI jest bezużyteczna (wolny backend wygląda jak daleki serwer, a HTTPS to
-    // ~3-4 RTT, więc mnoży też narzut łącza). Dlatego mierzymy osobno, PRZED GET-em:
-    //   dns_ms — czas pojedynczego rozwiązania nazwy (przekazany z net_workera bez re-DNS)
-    //   tcp_ms — CZYSTY handshake do przypiętego IP: dokładnie 1 RTT, zero serwera.
-    // IP bierzemy z fazy DNS, więc mamy je TEŻ gdy sonda padnie (DNS ok + TCP fail = blok IP).
-    r.dns_ms = -1; r.tcp_ms = -1;
+    const unsigned long probe_t0 = millis();
+    r.dns_ms = -1; r.tcp_ms = -1; r.ttfb_ms = -1.0f;
+    r.tls_state = CN_TLS_NONE;
     IPAddress target_ip;
     bool have_ip = false;
     if (pinned_ip) {
-        target_ip = *pinned_ip;
+        if (!nw_ip_to_ipv4(*pinned_ip, oct)) {
+            r.resolved_ip[0] = 0; r.ok = false; r.loss_pct = 100;
+            return;
+        }
+        target_ip = IPAddress(oct[0], oct[1], oct[2], oct[3]);
         have_ip = true;
         if (j.phases) r.dns_ms = pre_dns_ms >= 0.0f ? pre_dns_ms : 0.0f;
-    } else if (j.phases) {
+    } else {
+        int dns_rem = cn_rem_budget_ms(total_to, pre_elapsed_ms, probe_t0);
+        if (dns_rem > 3000) dns_rem = 3000;
         unsigned long d0 = millis();
-        bool dok = WiFi.hostByName(j.host, target_ip);
-        r.dns_ms = (float)(millis() - d0);
-        have_ip = dok;
+        have_ip = (dns_rem > 0) && nw_resolve_ipv4_bounded(j.host, target_ip, (uint32_t)dns_rem, abort_fn) &&
+                  nw_ip_to_ipv4(target_ip, oct);
+        if (j.phases) r.dns_ms = (float)(millis() - d0);
     }
     if (have_ip) {
         snprintf(r.resolved_ip, sizeof(r.resolved_ip), "%u.%u.%u.%u",
                  target_ip[0], target_ip[1], target_ip[2], target_ip[3]);
     } else {
-        r.resolved_ip[0] = 0;
+        r.resolved_ip[0] = 0; r.ok = false; r.loss_pct = 100;
+        if (abort_fn && abort_fn()) r.status_code = -12;
+        return;
     }
-    if (j.phases && have_ip) {
-        WiFiClient probe;
-        unsigned long pt0 = millis();
-        if (probe.connect(target_ip, (uint16_t)port, 3000)) r.tcp_ms = (float)(millis() - pt0);
-        probe.stop();
+    // N6: wspólny budżet czasu obejmuje również opcjonalną fazę TCP (nieblokujący connect + abort)
+    if (j.phases && !(abort_fn && abort_fn())) {
+        int rem_for_tcp = cn_rem_budget_ms(total_to, pre_elapsed_ms, probe_t0);
+        if (rem_for_tcp >= 400) {
+            int tcp_to = rem_for_tcp / 2;
+            if (tcp_to > 3000) tcp_to = 3000;
+            unsigned long pt0 = millis();
+            int psock = nw_tcp_connect_bounded(target_ip, (uint16_t)port, pt0, (uint32_t)tcp_to, abort_fn);
+            if (psock >= 0) {
+                r.tcp_ms = (float)(millis() - pt0);
+                lwip_close(psock);
+            }
+        }
+    }
+
+    int rem = cn_rem_budget_ms(total_to, pre_elapsed_ms, probe_t0);
+    if ((abort_fn && abort_fn()) || rem < 200) {
+        r.ok = false;
+        r.status_code = (abort_fn && abort_fn()) ? -12 : -11;
+        r.loss_pct = 100;
+        return;
     }
 
     int code = 0;
-    float ms = 0;
-    bool began = false;
-    if (pinned_ip) {
-        if (j.https) {
-            PinnedSecureClient sec(target_ip);
-            sec.setInsecure();
-            sec.setHandshakeTimeout((unsigned long)((to + 999) / 1000));
-            began = cn_run_http_client(sec, j, port, path, to, true, code, ms);
-        } else {
-            PinnedPlainClient plain(target_ip);
-            began = cn_run_http_client(plain, j, port, path, to, true, code, ms);
-        }
-    } else {
-        char url[180];
-        snprintf(url, sizeof(url), "%s://%s:%d%s",
-                 j.https ? "https" : "http", j.host, port, path);
-        WiFiClientSecure sec;
-        HTTPClient http;
-        began = http_begin_url(http, sec, String(url));
-        if (began) {
-            http.setTimeout((uint16_t)to);
-            http.setUserAgent(HTTP_PROBE_UA);
-            http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
-            http.setRedirectLimit(HTTP_PROBE_REDIRECT_MAX);
-            unsigned long t0 = millis();
-            code = j.http_get ? http.GET() : http.sendRequest("HEAD");
-            ms = (float)(millis() - t0);
-            http.end();
-        }
-    }
+    float ms = 0, ttfb_ms = -1.0f;
+    uint8_t tls_state = CN_TLS_NONE;
+    bool began = cn_run_http_client(target_ip, j, port, path, rem, true, abort_fn,
+                                    code, ms, ttfb_ms, tls_state, out_location, out_location_cap);
     if (!began) { r.ok = false; r.loss_pct = 100; return; }
     bool ok = j.expected_status > 0 ? (code == (int)j.expected_status)
                                     : (code >= 200 && code < 400);
-    r.ok = ok; r.rtt_ms = ms; r.ttfb_ms = ms; r.status_code = code; r.loss_pct = ok ? 0 : 100;
+    r.ok = ok; r.rtt_ms = ms; r.ttfb_ms = ttfb_ms; r.status_code = code; r.tls_state = tls_state;
+    r.loss_pct = ok ? 0 : 100;
 }
 
 // geo_ok z rDNS last-hopa: ostatnia etykieta hostnamu to ccTLD (2 znaki) → porównaj
@@ -260,7 +549,7 @@ static int cn_geo_ok(const char* host, const char* cc) {
 
 // Dopisanie z granicą: po obcięciu n >= cap i każde następne wywołanie nic nie pisze
 // (n += snprintf zawijało sizeof(buf) - n w size_t i pisało poza g_tx_scratch).
-static void cn_appendf(char* buf, size_t cap, size_t& n, const char* fmt, ...) {
+static void cn_appendf(char* buf, size_t cap, size_t& n, const char* fmt, ...) noexcept {
     if (n >= cap) return;
     va_list ap;
     va_start(ap, fmt);
@@ -269,70 +558,104 @@ static void cn_appendf(char* buf, size_t cap, size_t& n, const char* fmt, ...) {
     n = r < 0 ? cap : n + (size_t)r;
 }
 
+static size_t g_cn_tx_n = 0;
+static void cn_txf(const char* fmt, ...) noexcept {
+    if (g_cn_tx_n >= TX_SCRATCH_LEN) return;
+    va_list ap;
+    va_start(ap, fmt);
+    int r = vsnprintf(g_tx_scratch + g_cn_tx_n, TX_SCRATCH_LEN - g_cn_tx_n, fmt, ap);
+    va_end(ap);
+    g_cn_tx_n = r < 0 ? TX_SCRATCH_LEN : g_cn_tx_n + (size_t)r;
+}
+
+static void cn_ema_upd(float& ema, float val) noexcept {
+    ema = isnan(ema) ? val : ema * 0.7f + val * 0.3f;
+}
+
+static void cn_push_f(const char* name, float val, const char* fmt, const char* unit) noexcept {
+    if (isnan(val)) return;
+    char v[24];
+    snprintf(v, sizeof(v), fmt, val);
+    entity_push(name, v, unit);
+}
+
 // ── Wyślij wyniki ─────────────────────────────────────────────
 static void cn_send_results() {
-    // Współdzielony scratch TX (data_sender.h): batch i checknet budują JSON-y naprzemiennie
-    // w loop(), nigdy równolegle — jeden bufor zamiast dwóch (RAM-AUDIT 0.49).
-    // Referencja do tablicy: sizeof(buf) dalej = 3072 (18 użyć niżej bez zmian).
     char (&buf)[TX_SCRATCH_LEN] = g_tx_scratch;
-    size_t n = 0;
-    // Wiadomość `measure` (kontrakt/protokol/measure.md §2): jeden rekord na job; pola rodzaju
-    // (HTTP, DNS, trasa) i pozycja celu w "x" — BE przelicza to na wyniki checknetu.
-    cn_appendf(buf, sizeof(buf), n, "{\"type\":\"measure\",\"v\":1,\"m\":[");
+    size_t& n = g_cn_tx_n;
+    n = 0;
+    cn_txf("{\"type\":\"measure\",\"v\":1,\"m\":[");
     for (int i = 0; i < g_jobCount && n < sizeof(buf); i++) {
-        CnJob&    j = g_jobs[i];
-        CnResult& r = g_res[i];
-        bool gw = strcmp(j.target_kind, "gateway") == 0;
-        cn_appendf(buf, sizeof(buf), n,
-            "%s{\"kind\":\"net.%s\",\"target\":\"%s\",\"tk\":\"%s\",\"ok\":%s",
-            i ? "," : "", gw ? "lan" : j.kind, j.host, j.target_kind, r.ok ? "true" : "false");
-        if (strcmp(j.kind, "icmp") == 0) {
-            cn_appendf(buf, sizeof(buf), n, ",\"loss\":%.1f,\"n\":%d", r.loss_pct, r.samples);
-            if (r.ok) cn_appendf(buf, sizeof(buf), n, ",\"rtt\":%.1f,\"jit\":%.1f", r.rtt_ms, r.jitter_ms);
-        } else if (r.ok && strcmp(j.kind, "trace") != 0) {
-            cn_appendf(buf, sizeof(buf), n, ",\"rtt\":%.1f", r.rtt_ms);
+        CnJobMeta& j = g_jobs[i];
+        CnResult&  r = g_res[i];
+        const uint8_t rf = g_res_flags[i];
+        const bool is_def = ((rf & CN_RF_DEFERRED) != 0) || ((rf & CN_RF_DONE) == 0);
+        const bool is_blk = ((rf & CN_RF_BLOCKED) != 0);
+        const bool gw = strcmp(j.target_kind, "gateway") == 0;
+        const bool is_http = strcmp(j.kind, "http") == 0;
+        const bool http_3xx = is_http && r.status_code >= 300 && r.status_code < 400;
+        cn_txf("%s{\"kind\":\"net.%s\",\"target\":\"%s\",\"tk\":\"%s\",\"ok\":%s",
+            i ? "," : "", gw ? "lan" : j.kind, j.host, j.target_kind,
+            (!is_def && !is_blk && r.ok) ? "true" : "false");
+        // 54: jawna propagacja odmowy/odroczenia (BE checknet.js pomija busy/deferred/blocked)
+        if (is_def) cn_appendf(buf, sizeof(buf), n, ",\"deferred\":true");
+        if (is_blk) cn_appendf(buf, sizeof(buf), n, ",\"blocked\":true");
+        if (!is_def && !is_blk) {
+            if (!strcmp(j.kind, "icmp")) {
+                cn_txf(r.ok ? ",\"loss\":%.1f,\"n\":%d,\"rtt\":%.1f,\"jit\":%.1f" : ",\"loss\":%.1f,\"n\":%d",
+                       r.loss_pct, r.samples, r.rtt_ms, r.jitter_ms);
+            } else if ((r.ok || http_3xx) && strcmp(j.kind, "trace") != 0) {
+                cn_txf(",\"rtt\":%.1f", r.rtt_ms);
+            }
         }
-        cn_appendf(buf, sizeof(buf), n, ",\"x\":{\"to_region\":\"%s\",\"to_lat\":\"%s\",\"to_lon\":\"%s\"",
+        cn_txf(",\"x\":{\"to_region\":\"%s\",\"to_lat\":\"%s\",\"to_lon\":\"%s\"",
             j.to_region, j.to_lat, j.to_lon);
-        if (strcmp(j.kind, "dns") == 0 && r.ok) {
-            cn_appendf(buf, sizeof(buf), n, ",\"resolved_ip\":\"%s\",\"match\":%s",
+        if (!strcmp(j.kind, "dns") && r.ok) {
+            cn_txf(",\"resolved_ip\":\"%s\",\"match\":%s",
                 r.resolved_ip, r.match ? "true" : "false");
-        } else if (strcmp(j.kind, "http") == 0) {
-            cn_appendf(buf, sizeof(buf), n, ",\"status_code\":%d", r.status_code);
-            if (r.ok) cn_appendf(buf, sizeof(buf), n, ",\"ttfb_ms\":%.1f", r.ttfb_ms);
+        } else if (is_http) {
+            cn_txf(",\"status_code\":%d", r.status_code);
+            if (r.tls_state != CN_TLS_NONE) {
+                cn_txf(",\"tls_verified\":%s", r.tls_state == CN_TLS_VERIFIED ? "true" : "false");
+                if (r.tls_state == CN_TLS_CERT_ERR) cn_txf(",\"tls_error\":\"cert_verify_failed\"");
+            }
+            if ((r.ok || http_3xx) && r.ttfb_ms >= 0.0f) cn_txf(",\"ttfb_ms\":%.1f", r.ttfb_ms);
+            const char* loc = http_3xx ? cn_loc_get(i) : nullptr;
+            if (loc && loc[0]) cn_txf(",\"location\":\"%s\"", loc[0] == '\\' ? "\\\\untrusted" : loc);
         }
         if (g_tr_job == i) {
             if (g_tr_lh_host[0]) {
                 int gok = cn_geo_ok(g_tr_lh_host, j.to_region);
-                cn_appendf(buf, sizeof(buf), n, ",\"lh_host\":\"%s\"", g_tr_lh_host);
-                if (gok >= 0) cn_appendf(buf, sizeof(buf), n, ",\"geo_ok\":%s", gok ? "true" : "false");
+                cn_txf(",\"lh_host\":\"%s\"", g_tr_lh_host);
+                if (gok >= 0) cn_txf(",\"geo_ok\":%s", gok ? "true" : "false");
             }
-            cn_appendf(buf, sizeof(buf), n, ",\"reached\":%s,\"hops\":[", g_tr_reached ? "true" : "false");
+            cn_txf(",\"reached\":%s,\"hops\":[", g_tr_reached ? "true" : "false");
             bool first = true;
             for (int h = 0; h < g_tr_n && n < sizeof(buf) - 48; h++) {
-                if (g_tr_hops[h].ip == 0) continue;          // timeout — pomijamy (luka w ttl mówi sama)
-                uint32_t a = g_tr_hops[h].ip;                // network order
-                cn_appendf(buf, sizeof(buf), n, "%s{\"ttl\":%d,\"ip\":\"%u.%u.%u.%u\",\"ms\":%.0f}",
+                if (g_tr_hops[h].ip == 0) continue;
+                uint32_t a = g_tr_hops[h].ip;
+                cn_txf("%s{\"ttl\":%d,\"ip\":\"%u.%u.%u.%u\",\"ms\":%.0f}",
                     first ? "" : ",", g_tr_hops[h].ttl,
                     (unsigned)(a & 0xFF), (unsigned)((a >> 8) & 0xFF),
                     (unsigned)((a >> 16) & 0xFF), (unsigned)((a >> 24) & 0xFF),
                     g_tr_hops[h].ms);
                 first = false;
             }
-            cn_appendf(buf, sizeof(buf), n, "]");
+            cn_txf("]");
         }
-        cn_appendf(buf, sizeof(buf), n, "}}");
+        cn_txf("}}");
     }
-    cn_appendf(buf, sizeof(buf), n, "]}");
+    cn_txf("]}");
     if (n >= sizeof(buf)) { LOGW("cn", "result buffer overflow — skipped"); return; }
     ws_client_send_raw(buf);
     LOGD("cn", "cycle sent: %d jobs (%uB)", g_jobCount, (unsigned)n);
 
-    // Agregacja per-cykl → encje mon.net_* — TYLKO icmp (net_ping = rtt ICMP, nie tcp/http).
-    // Gateway (hop WiFi) NIE wchodzi do net_* — ma własne mon.link_* niżej.
+    // Agregacja per-cykl → encje mon.net_* — TYLKO icmp (gateway → mon.link_*).
     float sumRtt = 0, sumJit = 0, sumLoss = 0, sumRttPeer = 0; int okN = 0, peers = 0, icmpN = 0, lossN = 0;
     float gwPing = NAN, gwJit = NAN, gwLoss = NAN;
     for (int i = 0; i < g_jobCount; i++) {
+        if ((g_res_flags[i] & (CN_RF_DEFERRED | CN_RF_BLOCKED)) != 0 ||
+            (g_res_flags[i] & CN_RF_DONE) == 0) continue;
         if (strcmp(g_jobs[i].kind, "icmp") != 0) continue;
         CnResult& r = g_res[i];
         if (!strcmp(g_jobs[i].target_kind, "gateway")) {
@@ -341,51 +664,35 @@ static void cn_send_results() {
             continue;
         }
         icmpN++;
-        // Martwy peer (100%) mówi o DOSTĘPNOŚCI peera (offline/NAT gubi ICMP), nie o stracie
-        // pakietów NASZEGO łącza — nie wchodzi do net_loss (fleta pokazywała ~25% każdemu).
-        // Osiągalność peerów ma własną encję: node_peers. Anchory + żywe peery zostają.
-        if (!(r.loss_pct >= 100.0f && !strcmp(g_jobs[i].target_kind, "peer"))) {
-            sumLoss += r.loss_pct; lossN++;
-        }
+        bool is_peer = !strcmp(g_jobs[i].target_kind, "peer");
+        if (!(r.loss_pct >= 100.0f && is_peer)) { sumLoss += r.loss_pct; lossN++; }
         if (r.ok) {
             sumRtt += r.rtt_ms; sumJit += r.jitter_ms; okN++;
-            if (!strcmp(g_jobs[i].target_kind, "peer")) { peers++; sumRttPeer += r.rtt_ms; }
+            if (is_peer) { peers++; sumRttPeer += r.rtt_ms; }
         }
     }
 
     // mon.link_* (hop WiFi/LAN) — diagnoza "czy to WiFi noda, czy internet".
-    // RSSI NIE tu: mon.wifi_rssi już leci co 30s z basics (data_sender.cpp).
-    char v[24];
     if (!isnan(gwLoss)) {
-        g_ema_gwl = isnan(g_ema_gwl) ? gwLoss : g_ema_gwl * 0.7f + gwLoss * 0.3f;
-        if (!isnan(gwPing)) {
-            g_ema_gw  = isnan(g_ema_gw)  ? gwPing : g_ema_gw  * 0.7f + gwPing * 0.3f;
-            g_ema_gwj = isnan(g_ema_gwj) ? gwJit  : g_ema_gwj * 0.7f + gwJit  * 0.3f;
-        }
-        if (!isnan(g_ema_gw))  { snprintf(v, sizeof(v), "%.1f", g_ema_gw);  entity_push("mon.link_ping", v, "ms"); }
-        if (!isnan(g_ema_gwj)) { snprintf(v, sizeof(v), "%.1f", g_ema_gwj); entity_push("mon.link_jitter", v, "ms"); }
-        snprintf(v, sizeof(v), "%.0f", g_ema_gwl); entity_push("mon.link_loss", v, "%");
+        cn_ema_upd(g_ema_gwl, gwLoss);
+        if (!isnan(gwPing)) { cn_ema_upd(g_ema_gw, gwPing); cn_ema_upd(g_ema_gwj, gwJit); }
+        cn_push_f("mon.link_ping",   g_ema_gw,  "%.1f", "ms");
+        cn_push_f("mon.link_jitter", g_ema_gwj, "%.1f", "ms");
+        cn_push_f("mon.link_loss",   g_ema_gwl, "%.0f", "%");
     }
 
     if (icmpN == 0) return;   // cykl bez icmp → nie ruszaj net_*
-    if (okN) {
-        float ap = sumRtt / okN, aj = sumJit / okN;
-        g_ema_ping = isnan(g_ema_ping) ? ap : g_ema_ping * 0.7f + ap * 0.3f;
-        g_ema_jit  = isnan(g_ema_jit)  ? aj : g_ema_jit  * 0.7f + aj * 0.3f;
-    }
-    if (peers) { float anp = sumRttPeer / peers; g_ema_node = isnan(g_ema_node) ? anp : g_ema_node * 0.7f + anp * 0.3f; }
-    if (lossN) {   // cykl z samymi martwymi peerami → loss bez zmian (nie ma czego mierzyć)
-        float avgLoss = sumLoss / lossN;
-        g_ema_loss = isnan(g_ema_loss) ? avgLoss : g_ema_loss * 0.7f + avgLoss * 0.3f;
-    }
+    if (okN) { cn_ema_upd(g_ema_ping, sumRtt / okN); cn_ema_upd(g_ema_jit, sumJit / okN); }
+    if (peers) cn_ema_upd(g_ema_node, sumRttPeer / peers);
+    if (lossN) cn_ema_upd(g_ema_loss, sumLoss / lossN);
 
-    if (!isnan(g_ema_ping)) { snprintf(v, sizeof(v), "%.1f", g_ema_ping); entity_push("mon.net_ping", v, "ms"); }
-    if (!isnan(g_ema_node)) { snprintf(v, sizeof(v), "%.1f", g_ema_node); entity_push("mon.node_ping", v, "ms"); }
-    snprintf(v, sizeof(v), "%.1f", isnan(g_ema_jit) ? 0.0f : g_ema_jit); entity_push("mon.net_jitter", v, "ms");
-    if (!isnan(g_ema_loss)) { snprintf(v, sizeof(v), "%.0f", g_ema_loss); entity_push("mon.net_loss", v, "%"); }
-    // node_peers (v0.59, dawniej net_peers): to metryka P2P jak node_ping — net_* zostaje
-    // dla jakości WŁASNEGO łącza. BE aliasuje net_peers→node_peers od starych FW.
-    snprintf(v, sizeof(v), "%d", peers);        entity_push("mon.node_peers", v, "");
+    cn_push_f("mon.net_ping",   g_ema_ping, "%.1f", "ms");
+    cn_push_f("mon.node_ping",  g_ema_node, "%.1f", "ms");
+    cn_push_f("mon.net_jitter", isnan(g_ema_jit) ? 0.0f : g_ema_jit, "%.1f", "ms");
+    cn_push_f("mon.net_loss",   g_ema_loss, "%.0f", "%");
+    char v[16];
+    snprintf(v, sizeof(v), "%d", peers);
+    entity_push("mon.node_peers", v, "");
 }
 
 static void cn_finish_cycle() {
@@ -396,6 +703,7 @@ static void cn_finish_cycle() {
 // ── API ───────────────────────────────────────────────────────
 void checknet_init() {
     g_state = CN_IDLE; g_jobCount = 0; g_outstanding = 0;
+    cn_loc_reset();
     cn_load_config();
     traceroute_init();   // statyczny raw_pcb (raz na zawsze — patrz traceroute.h)
     // Pierwszy cykl po starcie: delay (WS/NTP/batch) + losowy rozrzut (anty-stampede po restarcie BE)
@@ -428,64 +736,75 @@ void checknet_run() {
     LOGD("cn", "check_assign sent");
 }
 
+static void cn_copy_coord(JsonVariantConst v, char* dst, size_t cap) {
+    if (v.is<const char*>()) strlcpy(dst, v.as<const char*>(), cap);
+    else snprintf(dst, cap, "%.6f", v | 0.0f);
+}
+
+static void cn_enqueue_job(NetJob& nj) {
+    int idx = g_jobCount++;
+    cn_save_meta(g_jobs[idx], nj.job);
+    memset(&g_res[idx], 0, sizeof(g_res[idx]));
+    g_res[idx].loss_pct = 100;
+    g_res_flags[idx] = 0;
+    nj.src = NW_CHECKNET;
+    nj.ref_idx = (int16_t)idx;
+    if (net_worker_enqueue(nj, false)) g_outstanding++;
+    else g_res_flags[idx] = CN_RF_DEFERRED | CN_RF_DONE;  // pełna kolejka = deferred, nie fail celu
+}
+
 void checknet_on_jobs(JsonArray jobs) {
     if (g_state != CN_WAIT) return;          // nieoczekiwane → ignoruj
     g_jobCount = 0;
+    g_outstanding = 0;
     g_tr_job = -1; g_tr_n = 0; g_tr_reached = false; g_tr_launched = false; g_tr_lh_host[0] = 0;
+    cn_loc_reset();
+
+    NetJob nj;
     for (JsonObject j : jobs) {
         if (g_jobCount >= g_cfg.max_jobs) break;
-        CnJob& job = g_jobs[g_jobCount];
-        memset(&job, 0, sizeof(job));
+        memset(&nj, 0, sizeof(nj));
+        CnJob& job = nj.job;
         strlcpy(job.kind,        j["kind"]        | "icmp",   sizeof(job.kind));
         strlcpy(job.host,        j["host"]        | "",       sizeof(job.host));
         strlcpy(job.target_kind, j["target_kind"] | "target", sizeof(job.target_kind));
         strlcpy(job.to_region,   j["to_region"]   | "ANY",    sizeof(job.to_region));
-        if (j["to_lat"].is<const char*>()) strlcpy(job.to_lat, j["to_lat"] | "", sizeof(job.to_lat));
-        else { float v = j["to_lat"] | 0.0f; snprintf(job.to_lat, sizeof(job.to_lat), "%.6f", v); }
-        if (j["to_lon"].is<const char*>()) strlcpy(job.to_lon, j["to_lon"] | "", sizeof(job.to_lon));
-        else { float v = j["to_lon"] | 0.0f; snprintf(job.to_lon, sizeof(job.to_lon), "%.6f", v); }
-        job.count           = j["count"]           | g_cfg.ping_count;
+        cn_copy_coord(j["to_lat"], job.to_lat, sizeof(job.to_lat));
+        cn_copy_coord(j["to_lon"], job.to_lon, sizeof(job.to_lon));
+        int cnt = j["count"] | (int)g_cfg.ping_count;
+        if (cnt < 1)  cnt = 1;
+        if (cnt > 10) cnt = 10;
+        job.count           = (uint8_t)cnt;
         job.port            = j["port"]            | 0;
         job.timeout_ms      = j["timeout_ms"]      | 0;
+        if (job.timeout_ms < 0) job.timeout_ms = 0;
+        if (job.timeout_ms > CN_HTTP_MAX_TIMEOUT_MS) job.timeout_ms = CN_HTTP_MAX_TIMEOUT_MS;
         job.expected_status = j["expected_status"] | 0;
         job.https           = (j["https"] | true) ? 1 : 0;
         job.http_get        = (strcmp(j["method"] | "HEAD", "GET") == 0) ? 1 : 0;
         strlcpy(job.path,     j["path"]     | "/", sizeof(job.path));
         strlcpy(job.expected, j["expected"] | "",  sizeof(job.expected));
-        if (strlen(job.host) == 0) continue;
-        g_jobCount++;
+        if (job.host[0] == '\0') continue;
+        cn_enqueue_job(nj);
     }
 
-    // Gateway-ping (v0.59): +1 lokalny job na końcu cyklu — ICMP do bramy = czysty hop
-    // WiFi/LAN, zero internetu. target_kind="gateway" → BE trzyma osobno (nie miesza
-    // z net_*); SSRF-guard wora przepuszcza z prywatnych celów WYŁĄCZNIE aktualną bramę.
-    // to_lat/lon "0" → BE nulluje (null-island), nie leci na mapę.
+    // Gateway-ping (v0.59): +1 lokalny job na końcu cyklu — ICMP do bramy = czysty hop WiFi/LAN.
     IPAddress gw = WiFi.gatewayIP();
     if ((uint32_t)gw != 0 && g_jobCount <= CHECKNET_MAX_JOBS) {
-        CnJob& job = g_jobs[g_jobCount];
-        memset(&job, 0, sizeof(job));
+        memset(&nj, 0, sizeof(nj));
+        CnJob& job = nj.job;
         strlcpy(job.kind, "icmp", sizeof(job.kind));
-        strlcpy(job.host, gw.toString().c_str(), sizeof(job.host));
+        snprintf(job.host, sizeof(job.host), "%u.%u.%u.%u", gw[0], gw[1], gw[2], gw[3]);
         strlcpy(job.target_kind, "gateway", sizeof(job.target_kind));
         strlcpy(job.to_region, "LAN", sizeof(job.to_region));
-        strlcpy(job.to_lat, "0", sizeof(job.to_lat));
-        strlcpy(job.to_lon, "0", sizeof(job.to_lon));
+        job.to_lat[0] = '0'; job.to_lon[0] = '0';
         job.count = g_cfg.ping_count;
-        g_jobCount++;
+        cn_enqueue_job(nj);
     }
 
     if (g_jobCount == 0) { g_state = CN_IDLE; return; }
-
-    // Wrzuć CAŁY cykl na worker (lo-prio) — worker serializuje (1 TLS naraz).
-    g_outstanding = 0;
-    for (int i = 0; i < g_jobCount; i++) {
-        memset(&g_res[i], 0, sizeof(g_res[i])); g_res[i].loss_pct = 100;
-        NetJob nj; memset(&nj, 0, sizeof(nj));
-        nj.src = NW_CHECKNET; nj.ref_idx = (int16_t)i; nj.job = g_jobs[i];
-        if (net_worker_enqueue(nj, false)) g_outstanding++;   // full → job zostaje jako fail
-    }
     LOGD("cn", "%d jobs queued (outstanding=%d)", g_jobCount, g_outstanding);
-    if (g_outstanding == 0) { cn_finish_cycle(); return; }    // nic nie weszło → wyślij fail-e
+    if (g_outstanding == 0) { cn_finish_cycle(); return; }
     g_state = CN_COLLECT; g_collectStart = millis();
 }
 
@@ -498,15 +817,23 @@ void checknet_on_net_result(const NetResult& nr) {
             for (int h = 0; h < nr.hop_n && h < TR_MAX_HOPS; h++) g_tr_hops[h] = nr.hops[h];
             g_tr_n = nr.hop_n; g_tr_reached = nr.reached; g_tr_job = i;
             strlcpy(g_tr_lh_host, nr.lh_host, sizeof(g_tr_lh_host));
+            g_res_flags[i] |= CN_RF_DONE;
+            if (nr.deferred) g_res_flags[i] |= CN_RF_DEFERRED;
+            if (nr.blocked)  g_res_flags[i] |= CN_RF_BLOCKED;
             LOGD("cn", "trace %s hops=%d reached=%d lh=%s", g_jobs[i].host, g_tr_n, g_tr_reached, g_tr_lh_host);
         } else {
             g_res[i] = nr.res;
-            CnJob& j = g_jobs[i];
-            LOGD("cn", "%s %s %s ok=%d %.0fms loss=%.0f%%", j.kind, j.target_kind, j.host,
-                 g_res[i].ok, g_res[i].rtt_ms, g_res[i].loss_pct);
-            // AUTONOMICZNY trace: peer całkiem głuchy → od razu szukamy WŁASNEGO last-hopa
-            // (trasa node->cel; BE-trace widzi świat z serwerowni). Max 1/cykl + cooldown.
-            if (!strcmp(j.kind, "icmp") && !strcmp(j.target_kind, "peer") &&
+            uint8_t rf = CN_RF_DONE;
+            if (nr.deferred) rf |= CN_RF_DEFERRED;
+            if (nr.blocked)  rf |= CN_RF_BLOCKED;
+            g_res_flags[i] = rf;
+            CnJobMeta& j = g_jobs[i];
+            if (rf == CN_RF_DONE && !strcmp(j.kind, "http") && nr.location[0]) cn_loc_store(i, nr.location);
+            LOGD("cn", "%s %s %s ok=%d %.0fms loss=%.0f%%%s%s", j.kind, j.target_kind, j.host,
+                 g_res[i].ok, g_res[i].rtt_ms, g_res[i].loss_pct,
+                 nr.deferred ? " DEFER" : "", nr.blocked ? " BLOCKED" : "");
+            // 54: AUTONOMICZNY trace tylko dla realnie wykonanej sondy (nie dla deferred/blocked!).
+            if (rf == CN_RF_DONE && !strcmp(j.kind, "icmp") && !strcmp(j.target_kind, "peer") &&
                 g_res[i].loss_pct >= 100 && !g_tr_launched && g_tr_job < 0 && tr_cd_ok(j.host) &&
                 (long)(millis() - g_tr_next) >= 0) {       // globalny CD: max 1 trace / trace_cd_ms
                 NetJob tj; memset(&tj, 0, sizeof(tj));

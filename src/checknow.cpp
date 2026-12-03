@@ -245,7 +245,17 @@ void checknow_on_net_result(const NetResult& nr) {
     if (ipStr[0])           n = appendf(buf, cap, n, ",\"ip\":\"%s\"", ipStr);
     if (nr.res.dns_ms >= 0 && is_http) n = appendf(buf, cap, n, ",\"dns_ms\":%.0f", nr.res.dns_ms);
     if (nr.res.tcp_ms >= 0 && is_http) n = appendf(buf, cap, n, ",\"tcp_ms\":%.0f", nr.res.tcp_ms);
-    if (nr.res.ttfb_ms > 0) n = appendf(buf, cap, n, ",\"ttfb_ms\":%.0f", nr.res.ttfb_ms);
+    if (is_http && nr.res.ttfb_ms >= 0.0f) n = appendf(buf, cap, n, ",\"ttfb_ms\":%.0f", nr.res.ttfb_ms);
+    if (is_http && nr.res.tls_state != CN_TLS_NONE) {
+        n = appendf(buf, cap, n, ",\"tls_verified\":%s", nr.res.tls_state == CN_TLS_VERIFIED ? "true" : "false");
+        if (nr.res.tls_state == CN_TLS_CERT_ERR) {
+            n = appendf(buf, cap, n, ",\"tls_error\":\"cert_verify_failed\"");
+        }
+    }
+    if (is_http && nr.location[0]) {
+        if (nr.location[0] == '\\') n = appendf(buf, cap, n, ",\"location\":\"\\\\untrusted\"");
+        else                        n = appendf(buf, cap, n, ",\"location\":\"%s\"", nr.location);
+    }
     if (!strcmp(kind, "icmp"))
         n = appendf(buf, cap, n, ",\"loss\":%.1f,\"jit\":%.1f,\"n\":%d",
                     nr.res.loss_pct, nr.res.jitter_ms, nr.res.samples);

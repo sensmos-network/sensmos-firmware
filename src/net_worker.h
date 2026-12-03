@@ -1,5 +1,6 @@
 #pragma once
 #include <Arduino.h>
+#include "net_transport.h"
 #include "config.h"       // MAX_DATA_LEN
 #include "checknet.h"     // CnJob, CnResult (deskryptor sondy + wynik)
 #include "traceroute.h"   // TrHop
@@ -34,10 +35,14 @@ struct NetResult {
     uint32_t heap_largest;  // largest-block z CHWILI decyzji o defer (log w loop bylby mylacy)
     bool     is_trace;  // wynik traceroute (hops[] wypelnione)
     CnResult res;
-    // fetch: wartosc wyciagnieta JSON-path na workerze + payload raportu do BE
+    // fetch: wartosc wyciagnieta JSON-path na workerze + payload raportu do BE;
+    // http (3xx przy no_redir): przefiltrowany naglowek Location (wzajemnie wykluczajace sie)
     float    store_val;
     bool     has_value;
-    char     payload[128];
+    union {
+        char payload[128];
+        char location[128];
+    };
     TrHop    hops[TR_MAX_HOPS];
     int16_t  hop_n;
     bool     reached;

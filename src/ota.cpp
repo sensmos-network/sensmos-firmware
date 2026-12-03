@@ -14,6 +14,14 @@
 #include <Preferences.h>
 #include <mbedtls/sha256.h>
 #include "lora_config.h"   // LORA_ENABLED — decyduje o targecie OTA (niżej)
+#include "net_worker.h"
+
+// Biny testowe (nigdy wydaniowe): 1 = zapis pending w NVS "pada", 2 = brak potwierdzenia
+// i nieudany rollBack(), 3 = brak potwierdzenia (rollback po OTA_CONFIRM_TIMEOUT_MS),
+// 4 = restart przed potwierdzeniem (rollback po OTA_CONFIRM_BOOTS_MAX bootach).
+#ifndef OTA_FAULT_INJECT
+#define OTA_FAULT_INJECT 0
+#endif
 
 // Build radiowy ma WŁASNY target OTA. Bez tego jedyną drogą wydania było podmienianie
 // sensmos-esp32s3.bin, czyli chwilowe wystawienie eksperymentu CAŁEJ flocie S3 — BE nie
@@ -52,16 +60,20 @@ static bool          s_confirm_armed = false;
 static unsigned long s_boot_ms       = 0;
 
 // ── Pobierz bin i zapisz do nieaktywnego slotu ────────────────
-// sha256 liczony na streamie; commit slotu (Update.end) DOPIERO po zgodności hasha.
+// sha256 liczony na streamie. Zwraca true z otwartym Update — slot przełącza dopiero
+// ota_handle (Update.end) po zapisaniu znacznika pending.
 static bool ota_download_flash(const char* url, const char* sha_expect) {
     WiFiClientSecure sec;
     WiFiClient       plain;
     HTTPClient       http;
     bool https = !strncmp(url, "https://", 8);
-    if (https) { sec.setInsecure(); if (!http.begin(sec, url)) return false; }
-    else       {                    if (!http.begin(plain, url)) return false; }
+    // Handshake TLS domyślnie do 120 s = tyle co TWDT, a GET nie odświeża watchdoga.
+    if (https) { sec.setInsecure(); sec.setHandshakeTimeout(OTA_HANDSHAKE_TIMEOUT_S); if (!http.begin(sec, url)) return false; }
+    else       {                                                                    if (!http.begin(plain, url)) return false; }
+    http.setConnectTimeout(OTA_CONNECT_TIMEOUT_MS);
     http.setTimeout(20000);
 
+    esp_task_wdt_reset();
     int code = http.GET();
     if (code != 200) {
         LOGE("ota", "HTTP %d", code);
@@ -81,8 +93,9 @@ static bool ota_download_flash(const char* url, const char* sha_expect) {
     WiFiClient* s = http.getStreamPtr();
     uint8_t buf[2048];
     size_t done = 0;
-    unsigned long last_data = millis(), last_log = 0;
+    unsigned long t_start = millis(), last_data = t_start, last_log = 0;
     while (done < (size_t)len) {
+        if (millis() - t_start > OTA_DOWNLOAD_MAX_MS) { LOGW("ota", "download over %lus", OTA_DOWNLOAD_MAX_MS / 1000UL); break; }
         size_t av = s->available();
         if (av) {
             int r = s->readBytes(buf, av > sizeof(buf) ? sizeof(buf) : av);
@@ -121,10 +134,73 @@ static bool ota_download_flash(const char* url, const char* sha_expect) {
         LOGE("ota", "sha256 mismatch (got %.16s want %.16s) — rejected", h_hex, sha_expect);
         Update.abort(); return false;
     }
-    if (!Update.end(true)) {
-        LOGE("ota", "Update.end: %s", Update.errorString());
+    return true;
+}
+
+// Znacznik pending zapisany i odczytany PRZED przełączeniem slotu: bez niego nowy obraz
+// nie miałby okna potwierdzenia ani rollbacku.
+static bool ota_mark_pending(const char* version) {
+    Preferences p;
+    if (!p.begin(NVS_NS_OTA, false)) return false;
+    p.remove("pboots"); p.remove("rbfail");
+#if OTA_FAULT_INJECT == 1
+    p.end();
+    return false;
+#else
+    size_t w = p.putString("pending", version);
+    String back = p.getString("pending", "");
+    p.end();
+    return w == strlen(version) && back == version;
+#endif
+}
+
+static void ota_clear_flags(bool all) {
+    Preferences p; p.begin(NVS_NS_OTA, false);
+    p.remove("pending"); p.remove("pboots");
+    if (all) p.remove("rbfail");
+    p.end();
+}
+
+// Flagi znikają dopiero po udanym rollBack(). Porażka: licznik rbfail w NVS, bez restartu
+// (ten sam obraz zostaje i dalej przyjmuje OTA); kolejna próba przy następnym boocie,
+// po OTA_ROLLBACK_TRIES porzucamy pending.
+static void ota_rollback(const char* why) {
+    bool ok = Update.canRollBack();
+#if OTA_FAULT_INJECT == 2
+    ok = false;
+#else
+    if (ok) ok = Update.rollBack();
+#endif
+    if (ok) {
+        ota_clear_flags(true);
+        LOGW("ota", "ROLLBACK (%s) — restarting into previous slot", why);
+        node_log_push("ota", why, false);
+        delay(200);
+        ESP.restart();
+    }
+    Preferences p; p.begin(NVS_NS_OTA, false);
+    uint8_t f = p.getUChar("rbfail", 0) + 1;
+    p.putUChar("rbfail", f);
+    if (f >= OTA_ROLLBACK_TRIES) { p.remove("pending"); p.remove("pboots"); }
+    p.end();
+    LOGE("ota", "rollback FAILED (%s), try %u/%u — staying on %s", why, f, OTA_ROLLBACK_TRIES, FW_VERSION);
+    node_log_push("ota", "rollback FAILED — staying", false);
+}
+
+// Pierwszeństwo OTA: wór kończy bieżący job i nie bierze następnych, potem czekamy na stertę.
+static bool ota_reserve() {
+    if (!net_worker_hold(OTA_WORKER_WAIT_MS)) {
+        LOGW("ota", "net worker busy > %lus — retry later", OTA_WORKER_WAIT_MS / 1000UL);
         return false;
     }
+    uint32_t t0 = millis(), fr = ESP.getFreeHeap(), blk = ESP.getMaxAllocHeap();
+    while ((fr < OTA_MIN_FREE || blk < OTA_MIN_BLK) && millis() - t0 < OTA_HEAP_WAIT_MS) {
+        esp_task_wdt_reset();
+        delay(100);
+        fr = ESP.getFreeHeap(); blk = ESP.getMaxAllocHeap();
+    }
+    if (fr < OTA_MIN_FREE || blk < OTA_MIN_BLK)
+        LOGW("ota", "low heap %uk blk %uk — trying anyway", fr / 1024, blk / 1024);
     return true;
 }
 
@@ -144,14 +220,21 @@ void ota_handle(JsonDocument& doc) {
     if (!strcmp(version, FW_VERSION)) { LOGD("ota", "already on %s — ignored", version); return; }
 
     LOGI("ota", "%s -> %s", FW_VERSION, version);
+    if (!ota_reserve()) { node_log_push("ota", "worker busy — not started", false); return; }
     node_log_push("ota", version, true);   // start pobierania
     if (!ota_download_flash(url, sha)) {
+        net_worker_release();
         LOGE("ota", "failed — staying on %s", FW_VERSION);
         node_log_push("ota", "download/flash FAILED (partition? http?)", false); return; }
+    if (!ota_mark_pending(version)) {
+        Update.abort(); net_worker_release();
+        LOGE("ota", "NVS pending write failed — slot not switched, staying on %s", FW_VERSION);
+        node_log_push("ota", "NVS pending FAILED — slot not switched", false); return; }
+    if (!Update.end(true)) {
+        ota_clear_flags(false); net_worker_release();
+        LOGE("ota", "Update.end: %s — staying on %s", Update.errorString(), FW_VERSION);
+        node_log_push("ota", "Update.end FAILED", false); return; }
 
-    Preferences p; p.begin(NVS_NS_OTA, false);
-    p.putString("pending", version);
-    p.end();
     LOGI("ota", "ok — restarting into %s", version);
     delay(500);
     ESP.restart();
@@ -161,7 +244,9 @@ void ota_handle(JsonDocument& doc) {
 void ota_init() {
     Preferences p; p.begin(NVS_NS_OTA, true);
     String pend = p.getString("pending", "");
+    uint8_t rbf = p.getUChar("rbfail", 0);
     p.end();
+    if (rbf) LOGW("ota", "earlier rollback failed x%u", rbf);
     if (!pend.length()) return;
     if (pend == FW_VERSION) {
         // KNOWN-ISSUES #8: nowy FW ginący na starcie (crash softowy albo brownout przy
@@ -172,11 +257,9 @@ void ota_init() {
         Preferences w; w.begin(NVS_NS_OTA, false);
         uint8_t boots = w.getUChar("pboots", 0) + 1;
         if (boots >= OTA_CONFIRM_BOOTS_MAX) {
-            w.remove("pending"); w.remove("pboots"); w.end();
+            w.end();
             LOGW("ota", "boot #%u of %s without confirm — ROLLBACK before radio init", boots, FW_VERSION);
-            node_log_push("ota", "rollback: boot-loop on new fw", false);
-            if (Update.canRollBack()) { Update.rollBack(); delay(200); ESP.restart(); }
-            LOGE("ota", "rollback not possible — staying");
+            ota_rollback("rollback: boot-loop on new fw");
             return;
         }
         w.putUChar("pboots", boots); w.end();
@@ -186,24 +269,27 @@ void ota_init() {
              boots, OTA_CONFIRM_BOOTS_MAX, FW_VERSION, OTA_CONFIRM_TIMEOUT_MS / 1000UL);
     } else {
         // wersja inna niż pending → wcześniejszy rollback / stary slot; wyczyść flagi
-        Preferences w; w.begin(NVS_NS_OTA, false); w.remove("pending"); w.remove("pboots"); w.end();
+        ota_clear_flags(false);
         LOGW("ota", "boot %s with pending=%s — flag cleared (rollback?)", FW_VERSION, pend.c_str());
     }
 }
 
 void ota_tick() {
     if (!s_confirm_armed) return;
+#if OTA_FAULT_INJECT == 4
+    if (millis() - s_boot_ms > 20000UL) { LOGW("ota", "FAULT_INJECT: restart before confirm"); delay(100); ESP.restart(); }
+#endif
+#if OTA_FAULT_INJECT < 2
     if (ws_client_connected()) {
         s_confirm_armed = false;
-        Preferences p; p.begin(NVS_NS_OTA, false); p.remove("pending"); p.remove("pboots"); p.end();
+        ota_clear_flags(true);
         LOGI("ota", "%s confirmed (WS online)", FW_VERSION);
         return;
     }
+#endif
     if (millis() - s_boot_ms > OTA_CONFIRM_TIMEOUT_MS) {
         s_confirm_armed = false;
-        Preferences p; p.begin(NVS_NS_OTA, false); p.remove("pending"); p.remove("pboots"); p.end();
         LOGW("ota", "no WS after update — ROLLBACK to previous slot");
-        if (Update.canRollBack()) { Update.rollBack(); delay(200); ESP.restart(); }
-        else LOGE("ota", "rollback not possible — staying");
+        ota_rollback("rollback: no WS after update");
     }
 }

@@ -7,10 +7,18 @@
 // w panelu i zeby rollout floty nigdy nie zlapal plytek z radiem (rozne stringi wersji).
 #define FW_BASE "1.16"
 #define WS_PROTO 2          // 2 = pomiary jako `measure` (checknet, punch); wersja protokołu WS: kontrakt/protokol/ws.md §1.1
-#if LORA_ENABLED
-  #define FW_VERSION FW_BASE "-lora2"
+// Biny testowe OTA (ota.cpp, OTA_FAULT_INJECT=N) mają sufiks "-fiN" — inna wersja niż wydanie.
+#if defined(OTA_FAULT_INJECT) && OTA_FAULT_INJECT
+  #define FW_FI_STR2(x) #x
+  #define FW_FI_STR(x)  FW_FI_STR2(x)
+  #define FW_FI_SUFFIX  "-fi" FW_FI_STR(OTA_FAULT_INJECT)
 #else
-  #define FW_VERSION FW_BASE
+  #define FW_FI_SUFFIX  ""
+#endif
+#if LORA_ENABLED
+  #define FW_VERSION FW_BASE "-lora2" FW_FI_SUFFIX
+#else
+  #define FW_VERSION FW_BASE FW_FI_SUFFIX
 #endif
 
 struct NetResult;   // net_worker.h (fwd)

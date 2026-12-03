@@ -20,12 +20,17 @@
 #include <WiFiClientSecure.h>
 #include <ArduinoJson.h>
 #include <math.h>
+#include <esp_task_wdt.h>
 #include "ping/ping_sock.h"
 #include "lwip/ip_addr.h"
 #include "tunnel.h"   // 0.68: tunnel_active() — przy sesji terminalowej TLS czeka na większy blok (rezerwa tunelu)
 
 static QueueHandle_t s_hiQ = nullptr, s_loQ = nullptr, s_resQ = nullptr;
 static volatile bool s_busy = false;
+// Worker trzyma s_run przez czas joba; OTA bierze go, żeby nowe joby (TLS) nie konkurowały
+// z pobieraniem o stertę. Mutex oddawany przed wysyłką wyniku, więc pełna s_resQ nie blokuje OTA.
+static SemaphoreHandle_t s_run = nullptr;
+static volatile bool     s_hold = false;   // OTA czeka: nie bierz s_run ponownie (worker ma wyższy priorytet niż loop)
 // metryki (worker pisze, loop czyta 1/min — telemetria, wyścigi nieszkodliwe)
 static volatile uint32_t s_busy_acc_ms = 0;   // suma czasu wykonywania w oknie
 static volatile float    s_wait_ema    = 0;   // EMA czekania joba w kolejce (ms)
@@ -180,8 +185,8 @@ struct FetchCapStream : public Stream {
 static void nw_run_fetch(NetJob& nj, NetResult& out) {
     CnResult& r = out.res;
     if (nw_tls_defer(nj.url, &out.heap_largest)) { out.deferred = true; return; }
-    HTTPClient http;
     WiFiClientSecure sec;
+    HTTPClient http;
     if (!http_begin_url(http, sec, String(nj.url))) { r.ok = false; return; }
     http.setTimeout(HTTP_TIMEOUT_FETCH);
     http.setUserAgent(HTTP_PROBE_UA);                              // fetch/change-watcher: jak browser
@@ -367,10 +372,13 @@ static void nw_task(void*) {
     NetJob j;
     bool run = false; uint32_t run_t0 = 0, run_h0 = 0; int run_n = 0;
     for (;;) {
+        if (s_hold) { vTaskDelay(pdMS_TO_TICKS(20)); continue; }
+        if (xSemaphoreTake(s_run, pdMS_TO_TICKS(100)) != pdTRUE) continue;
         // punch-gate: po STUN nie zaczynaj lo-jobów (trace = 30s) — okno punch by przepadło
         bool got = (xQueueReceive(s_hiQ, &j, 0) == pdTRUE) ||
                    (!punch_gate_active() && xQueueReceive(s_loQ, &j, 0) == pdTRUE);
         if (!got) {
+            xSemaphoreGive(s_run);
             if (run) {   // kolejki puste → koniec PRZEBIEGU wora: END z podsumowaniem (ile jobów, czas, heap)
                 LOGI("wor", "END pass: %d job%s | %ums | heap=%uk->%uk",
                      run_n, run_n == 1 ? "" : "s", millis() - run_t0, run_h0 / 1024, ESP.getFreeHeap() / 1024);
@@ -395,6 +403,7 @@ static void nw_task(void*) {
         LOGI("wor", "  %s %s %s | heap %uk->%uk blk %uk | %ums %s",
              nw_src_name(j.src), j.job.kind, j.job.host, jh0 / 1024, ESP.getFreeHeap() / 1024,
              ESP.getMaxAllocHeap() / 1024, dt, out.deferred ? "DEFER" : (out.res.ok ? "OK" : "FAIL"));
+        xSemaphoreGive(s_run);
         xQueueSend(s_resQ, &out, portMAX_DELAY);
         s_busy = false;
     }
@@ -405,7 +414,8 @@ bool net_worker_init() {
     s_hiQ  = xQueueCreate(NET_JOBQ_DEPTH, sizeof(NetJob));
     s_loQ  = xQueueCreate(NET_JOBQ_DEPTH, sizeof(NetJob));
     s_resQ = xQueueCreate(NET_RESQ_DEPTH, sizeof(NetResult));
-    if (!s_hiQ || !s_loQ || !s_resQ) { LOGE("net", "queue alloc failed"); return false; }
+    s_run  = xSemaphoreCreateMutex();
+    if (!s_hiQ || !s_loQ || !s_resQ || !s_run) { LOGE("net", "queue alloc failed"); return false; }
     // prio 5 (>loop=1): sondy głównie blokują na I/O i oddają CPU; spike potwierdził brak
     // głodzenia loop() przy tym prio. Ostatni rdzeń (dual: APP=1, C3 single-core: 0) —
     // nie kolidować z WiFi/lwIP na core 0 tam, gdzie są dwa rdzenie.
@@ -421,6 +431,24 @@ bool net_worker_enqueue(const NetJob& j, bool hi) {
     NetJob stamped = j;
     stamped.enq_ms = millis();
     return xQueueSend(q, &stamped, 0) == pdTRUE;
+}
+
+bool net_worker_hold(uint32_t timeout_ms) {
+    if (!s_run) return true;
+    s_hold = true;
+    uint32_t t0 = millis();
+    do {
+        if (xSemaphoreTake(s_run, pdMS_TO_TICKS(100)) == pdTRUE) return true;
+        esp_task_wdt_reset();
+    } while (millis() - t0 < timeout_ms);
+    s_hold = false;
+    return false;
+}
+
+void net_worker_release() {
+    if (!s_run) return;
+    xSemaphoreGive(s_run);
+    s_hold = false;
 }
 
 bool net_worker_poll(NetResult& out) {

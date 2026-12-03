@@ -47,6 +47,8 @@ struct NetResult {
 bool     net_worker_init();                      // twórz task + kolejki (po WiFi/traceroute_init)
 bool     net_worker_enqueue(const NetJob& j, bool hi);  // hi=true → priorytet monitorów
 bool     net_worker_poll(NetResult& out);        // pobierz jeden gotowy wynik (nieblokujące)
+bool     net_worker_hold(uint32_t timeout_ms);   // OTA: poczekaj na koniec joba i wstrzymaj kolejne (loop)
+void     net_worker_release();                   // OTA: wznów workera po nieudanej aktualizacji
 uint16_t net_worker_pending();                   // głębokość kolejek hi+lo (metryka)
 // Metryki saturacji (ASYNC-QUEUE §10) — wołaj 1/min z pinga; busy% liczone od
 // poprzedniego wywołania (okno = okres raportowania), wait = EMA czekania w kolejce.

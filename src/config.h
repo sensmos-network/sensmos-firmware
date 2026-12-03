@@ -175,6 +175,17 @@
 // wyżej jest nieosiągalny. Licznik bootów z pending w NVS — po tylu nieudanych bootach
 // rollback JUŻ w ota_init, przed szczytem poboru przy inicjalizacji radia.
 #define OTA_CONFIRM_BOOTS_MAX   3
+#define OTA_ROLLBACK_TRIES      3         // nieudane rollBack() (po jednym na boot), potem zostajemy na nowym slocie
+// Pierwszeństwo OTA przed worem: czekamy na koniec bieżącego joba, potem na stertę pod TLS
+// (blok jak MONITORS_HTTP_MIN_HEAP + bufor sektora Update). Brak sterty po czasie = próba mimo to,
+// bo stały niedobór nie może trwale zablokować aktualizacji.
+#define OTA_WORKER_WAIT_MS      30000UL
+#define OTA_HEAP_WAIT_MS        10000UL
+#define OTA_MIN_FREE            56000
+#define OTA_MIN_BLK             32000
+#define OTA_CONNECT_TIMEOUT_MS  10000
+#define OTA_HANDSHAKE_TIMEOUT_S 15
+#define OTA_DOWNLOAD_MAX_MS     600000UL
 
 // traceroute: node robi autonomiczny trace do głuchych peerów przez statyczny raw ICMP pcb
 // (LWIP), wołany z checknet i net_worker; BE robi komplementarny trace od siebie (peer_probes).

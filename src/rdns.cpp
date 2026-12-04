@@ -4,23 +4,35 @@
 #include <WiFiUdp.h>
 
 // Parsuj nazwę DNS (etykiety + kompresja RFC1035) z odpowiedzi → out ("a.b.c").
+// K4-7a: akceptuje wyłącznie bezpieczny alfabet nazwy hosta (A-Z a-z 0-9 '-' '_'
+// i separator '.'); przy błędzie zawsze zeruje out (wywołujący może ignorować bool).
 static bool dns_read_name(const uint8_t* pkt, int len, int pos, char* out, size_t outlen) {
+    if (!out || !outlen) return false;
     size_t o = 0; int guard = 0;
-    while (pos < len && guard++ < 40) {
-        uint8_t l = pkt[pos];
-        if (l == 0) break;
-        if ((l & 0xC0) == 0xC0) {                       // wskaźnik kompresji
-            if (pos + 1 >= len) return false;
-            pos = ((l & 0x3F) << 8) | pkt[pos + 1];
-            continue;
+    if (pkt && pos >= 0) {
+        while (pos < len && guard++ < 40) {
+            uint8_t l = pkt[pos];
+            if (l == 0) { out[o] = 0; return o > 0; }
+            if ((l & 0xC0) == 0xC0) {                       // wskaźnik kompresji
+                if (pos + 1 >= len) break;
+                pos = ((l & 0x3F) << 8) | pkt[pos + 1];
+                continue;
+            }
+            if ((l & 0xC0) || l >= len - pos || o + l + 2 >= outlen) break;
+            if (o) out[o++] = '.';
+            for (uint8_t k = 0; k < l; k++) {
+                uint8_t c = pkt[pos + 1 + k];
+                uint8_t lc = (uint8_t)(c | 0x20);
+                if (!((lc >= 'a' && lc <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_'))
+                    goto fail;
+                out[o++] = (char)c;
+            }
+            pos += l + 1;
         }
-        if (pos + 1 + l > len || o + l + 2 >= outlen) return false;
-        if (o) out[o++] = '.';
-        memcpy(out + o, pkt + pos + 1, l); o += l;
-        pos += l + 1;
     }
-    out[o] = 0;
-    return o > 0;
+fail:
+    out[0] = 0;
+    return false;
 }
 
 bool rdns_ptr(uint32_t ip_netorder, char* out, size_t outlen, uint32_t timeout_ms) {

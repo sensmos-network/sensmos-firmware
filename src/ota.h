@@ -12,3 +12,4 @@
 void ota_init();                       // boot: sprawdź czy to pierwszy start po OTA
 void ota_tick();                       // potwierdzenie (WS online) albo rollback po timeoucie
 void ota_handle(JsonDocument& doc);    // handler wiadomości WS "ota"
+const char* ota_boot_note();           // "no_rollback_net" po OTA bez znacznika pending, inaczej nullptr

@@ -16,7 +16,7 @@
 #include "lora_config.h"   // LORA_ENABLED — decyduje o targecie OTA (niżej)
 #include "net_worker.h"
 
-// Biny testowe (nigdy wydaniowe): 1 = zapis pending w NVS "pada", 2 = brak potwierdzenia
+// Biny testowe (nigdy wydaniowe): 1 = zapis pending w NVS "pada" (OTA idzie bez siatki), 2 = brak potwierdzenia
 // i nieudany rollBack(), 3 = brak potwierdzenia (rollback po OTA_CONFIRM_TIMEOUT_MS),
 // 4 = restart przed potwierdzeniem (rollback po OTA_CONFIRM_BOOTS_MAX bootach).
 #ifndef OTA_FAULT_INJECT
@@ -58,6 +58,11 @@
 
 static bool          s_confirm_armed = false;
 static unsigned long s_boot_ms       = 0;
+// Aktualizacja bez znacznika pending (NVS nie przyjął zapisu): znacznik w RTC przeżywa
+// ESP.restart(), nowy obraz zgłasza go w identify jako ota_note.
+#define OTA_NO_NET_MAGIC 0x4E4F4E54UL
+RTC_NOINIT_ATTR static uint32_t s_rtc_no_net;
+static bool          s_no_net_boot   = false;
 
 // ── Pobierz bin i zapisz do nieaktywnego slotu ────────────────
 // sha256 liczony na streamie. Zwraca true z otwartym Update — slot przełącza dopiero
@@ -226,12 +231,19 @@ void ota_handle(JsonDocument& doc) {
         net_worker_release();
         LOGE("ota", "failed — staying on %s", FW_VERSION);
         node_log_push("ota", "download/flash FAILED (partition? http?)", false); return; }
-    if (!ota_mark_pending(version)) {
-        Update.abort(); net_worker_release();
-        LOGE("ota", "NVS pending write failed — slot not switched, staying on %s", FW_VERSION);
-        node_log_push("ota", "NVS pending FAILED — slot not switched", false); return; }
+    // Zasada nr 1: pełne NVS nie może blokować aktualizacji. Najpierw zwalniamy klucze OTA
+    // i ponawiamy raz; dalej bez zapisu = przełączenie jak w 1.16, bez siatki rollbacku.
+    bool net = ota_mark_pending(version);
+    if (!net) { ota_clear_flags(true); net = ota_mark_pending(version); }
+    if (!net) {
+        LOGW("ota", "NVS pending write failed — updating WITHOUT rollback net");
+        node_log_push("ota", "ota_no_rollback_net", false);
+        s_rtc_no_net = OTA_NO_NET_MAGIC;
+    }
     if (!Update.end(true)) {
-        ota_clear_flags(false); net_worker_release();
+        s_rtc_no_net = 0;
+        if (net) ota_clear_flags(false);
+        net_worker_release();
         LOGE("ota", "Update.end: %s — staying on %s", Update.errorString(), FW_VERSION);
         node_log_push("ota", "Update.end FAILED", false); return; }
 
@@ -242,6 +254,12 @@ void ota_handle(JsonDocument& doc) {
 
 // ── Potwierdzenie po boocie / rollback ────────────────────────
 void ota_init() {
+    if (s_rtc_no_net == OTA_NO_NET_MAGIC) {
+        s_no_net_boot = true;
+        LOGW("ota", "%s installed without rollback net (NVS)", FW_VERSION);
+        node_log_push("ota", "ota_no_rollback_net", false);
+    }
+    s_rtc_no_net = 0;
     Preferences p; p.begin(NVS_NS_OTA, true);
     String pend = p.getString("pending", "");
     uint8_t rbf = p.getUChar("rbfail", 0);
@@ -293,3 +311,5 @@ void ota_tick() {
         ota_rollback("rollback: no WS after update");
     }
 }
+
+const char* ota_boot_note() { return s_no_net_boot ? "no_rollback_net" : nullptr; }

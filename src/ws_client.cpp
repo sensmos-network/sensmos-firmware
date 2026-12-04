@@ -167,6 +167,7 @@ static void send_identify() {
     doc["enonce"]    = enonce_hex;    // pół soli klucza sesji
     doc["firmware"]  = FW_VERSION;
     doc["proto"]     = WS_PROTO;
+    if (const char* on = ota_boot_note()) doc["ota_note"] = on;
     if (pairing_has_key()) doc["remote"] = 1;   // sparowany → BE wie, że node może otworzyć tunel
 #if LORA_ENABLED
     // Zdolność radiowa wykryta przy starcie (SX1262 faktycznie odpowiedział) — BE wysyła

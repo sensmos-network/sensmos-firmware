@@ -9,7 +9,7 @@ This file is the version history reconstructed from commits. Current version:
 
 Wydanie tylko z poprawkami ścieżki OTA i pamięci; bez nowych funkcji.
 
-- **Znacznik `pending` przed przełączeniem slotu** (`ota.cpp`). Wcześniej `Update.end(true)` przełączało slot, a dopiero potem zapisywano `pending` bez sprawdzenia. Teraz zapis jest odczytywany kontrolnie przed `Update.end`. Błąd zapisu zostawia stary slot, błąd `Update.end` usuwa `pending`.
+- **Znacznik `pending` przed przełączeniem slotu** (`ota.cpp`). Wcześniej `Update.end(true)` przełączało slot, a dopiero potem zapisywano `pending` bez sprawdzenia. Teraz zapis jest odczytywany kontrolnie przed `Update.end`, a błąd `Update.end` usuwa `pending`. Gdy NVS nie przyjmie zapisu, kod usuwa klucze OTA i ponawia raz. Jeśli dalej się nie da, aktualizacja idzie jak w 1.16, bez siatki rollbacku: pełne NVS nie blokuje OTA. Nowy obraz zgłasza to w `identify` jako `ota_note: "no_rollback_net"` i w logu noda.
 - **Rollback sprawdzany** (`ota.cpp`). Flagi `pending/pboots` znikają dopiero po udanym `rollBack()`. Porażka zwiększa licznik `rbfail` w NVS i trafia do logu noda, bez restartu. Kolejna próba przy następnym boocie, po 3 porażkach nod zostaje na bieżącym obrazie (dalej przyjmuje OTA).
 - **OTA ma pierwszeństwo przed worem** (`net_worker.cpp`). Przed pobraniem OTA czeka do 30 s na koniec bieżącego joba i wstrzymuje kolejne, potem do 10 s na stertę pod TLS. Bez końca joba OTA nie startuje (BE ponawia). Przy niedoborze sterty próbuje mimo to.
 - **Limity czasu OTA**: handshake TLS 15 s (było 120 s, tyle co watchdog), connect 10 s, łączny limit pobierania 10 min.

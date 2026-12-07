@@ -16,6 +16,8 @@ void wifi_maintain();   // watchdog 0.74: reconnect po zerwaniu + twardy reboot 
 bool wifi_has_config();
 void wifi_save_config(const char* ssid, const char* password);
 void wifi_setup_mdns();
+bool  wifi_txp_set(float dbm);   // 0 = domyślna (po restarcie); inaczej poziom wifi_power_t, zapis w NVS
+float wifi_txp_current();       // dBm
 
 // Flaga „deleted" (owner skasował z apki → BE WS „deleted"): node w BLE onboarding, trzyma klucze.
 bool node_deleted_get();

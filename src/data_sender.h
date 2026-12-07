@@ -7,11 +7,14 @@
 // w panelu i zeby rollout floty nigdy nie zlapal plytek z radiem (rozne stringi wersji).
 #define FW_BASE "1.17"
 #define WS_PROTO 2          // 2 = pomiary jako `measure` (checknet, punch); wersja protokołu WS: kontrakt/protokol/ws.md §1.1
-// Biny testowe OTA (ota.cpp, OTA_FAULT_INJECT=N) mają sufiks "-fiN" — inna wersja niż wydanie.
+// Biny testowe OTA (ota.cpp, OTA_FAULT_INJECT=N) mają sufiks "-fiN" — inna wersja niż wydanie;
+// inne biny testowe: -DFW_TEST_TAG=xyz daje sufiks "-xyz".
+#define FW_FI_STR2(x) #x
+#define FW_FI_STR(x)  FW_FI_STR2(x)
 #if defined(OTA_FAULT_INJECT) && OTA_FAULT_INJECT
-  #define FW_FI_STR2(x) #x
-  #define FW_FI_STR(x)  FW_FI_STR2(x)
   #define FW_FI_SUFFIX  "-fi" FW_FI_STR(OTA_FAULT_INJECT)
+#elif defined(FW_TEST_TAG)
+  #define FW_FI_SUFFIX  "-" FW_FI_STR(FW_TEST_TAG)
 #else
   #define FW_FI_SUFFIX  ""
 #endif

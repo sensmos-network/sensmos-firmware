@@ -117,12 +117,22 @@ static void cmd_get_info(JsonDocument& doc, const char* cmd) {
         "\"backend\":\"%s\","
         "\"pubkey\":\"%.32s...\","
         "\"registered\":%s,"
+        "\"txp\":%.2f,"
         "\"firmware\":\"" FW_VERSION "\"}",
         g_device_id, g_eth_address, g_owner_address,
         g_local_ip,
         g_backend_url, pubkey_hex,
-        strlen(g_owner_address) > 0 ? "true" : "false");
+        strlen(g_owner_address) > 0 ? "true" : "false",
+        wifi_txp_current());
     serial_out().printf("[serial] %s\n", resp);
+}
+
+// {"cmd":"set_txpower","dbm":8.5}: 19.5/19/18.5/17/15/13/11/8.5/7/5/2/-1; 0 = domyślna po restarcie.
+static void cmd_set_txpower(JsonDocument& doc, const char* cmd) {
+    if (!doc["dbm"].is<float>() && !doc["dbm"].is<int>()) { serial_respond("error", cmd, "no_dbm"); return; }
+    float dbm = doc["dbm"].as<float>();
+    if (!wifi_txp_set(dbm)) { serial_respond("error", cmd, "dbm_not_supported"); return; }
+    serial_out().printf("[serial] {\"status\":\"ok\",\"cmd\":\"%s\",\"txp\":%.2f}\n", cmd, dbm > 0 ? dbm : 0.0f);
 }
 
 static void cmd_get_token(JsonDocument& doc, const char* cmd) {
@@ -159,6 +169,7 @@ static void cmd_help(JsonDocument& doc, const char* cmd) {
     serial_out().println("  {\"cmd\":\"unregister\",\"owner\":\"0x...\"}");
     serial_out().println("  {\"cmd\":\"get_info\"}");
     serial_out().println("  {\"cmd\":\"get_token\"}");
+    serial_out().println("  {\"cmd\":\"set_txpower\",\"dbm\":8.5}  <- WiFi TX power (0 = default)");
     serial_out().println("  {\"cmd\":\"usb_register\"|\"usb_round\"|\"usb_sign\"}  <- USB onboarding");
     serial_out().println("  {\"cmd\":\"factory_reset\"}  <- serial only");
     serial_out().println("  {\"cmd\":\"help\"}            <- serial only\n");
@@ -220,6 +231,7 @@ static const CmdEntry CMD_TABLE[] = {
     { "unregister",      cmd_unregister },
     { "get_info",        cmd_get_info },
     { "get_token",       cmd_get_token },
+    { "set_txpower",     cmd_set_txpower },
     { "done",            cmd_done },
     { "factory_reset",   cmd_factory_reset },
     { "help",            cmd_help },

@@ -21,6 +21,41 @@ static void wifi_apply_country() {
     if (e != ESP_OK) LOGW("wifi", "set_country: %d", (int)e);
 }
 
+// Moc nadawania z NVS (sensmos_wifi/wifi_txp, ćwiartki dBm jak wifi_power_t; brak = domyślna sterownika).
+// Część ESP32-C3 SuperMini ma wadliwą antenę: skan widzi AP, ale router nie dostaje żadnej ramki,
+// a przy 8,5 dBm łączą się normalnie. Komenda serial set_txpower ustawia ją ręcznie na każdym celu.
+static const int8_t TXP_LEVELS[] = { 78, 76, 74, 68, 60, 52, 44, 34, 28, 20, 8, -4 };
+
+static int8_t wifi_txp_saved() {
+    Preferences p; p.begin("sensmos_wifi", true);
+    int8_t q = p.getChar("wifi_txp", 0);
+    p.end();
+    return q;
+}
+
+static void wifi_txp_apply(int8_t q) {
+    if (!q) return;
+    if (!WiFi.setTxPower((wifi_power_t)q)) LOGW("wifi", "setTxPower(%d) failed", q);
+    else LOGI("wifi", "tx power %.2f dBm", q / 4.0f);
+}
+
+bool wifi_txp_set(float dbm) {
+    Preferences p; p.begin("sensmos_wifi", false);
+    if (dbm <= 0) { p.remove("wifi_txp"); p.end(); LOGI("wifi", "tx power: default after restart"); return true; }
+    int8_t q = 0;
+    for (int8_t l : TXP_LEVELS) if (fabsf(l / 4.0f - dbm) < 0.01f) q = l;
+    if (!q) { p.end(); return false; }
+    p.putChar("wifi_txp", q);
+    p.end();
+    if (WiFi.getMode() != WIFI_OFF) wifi_txp_apply(q);
+    return true;
+}
+
+float wifi_txp_current() {
+    if (WiFi.getMode() == WIFI_OFF) return wifi_txp_saved() / 4.0f;
+    return WiFi.getTxPower() / 4.0f;
+}
+
 bool wifi_has_config() {
     Preferences prefs;
     prefs.begin("sensmos_wifi", true);
@@ -122,6 +157,8 @@ bool wifi_connect(const char* ssid, const char* password) {
     if (WiFi.getMode() != WIFI_STA) WiFi.mode(WIFI_STA);
     WiFi.setSleep(false);
     wifi_apply_country();    // kanały 12-13 (EU)
+    int8_t txq = wifi_txp_saved();
+    wifi_txp_apply(txq);
     g_last_disc_reason = 0;
     static bool s_evt_reg = false;
     if (!s_evt_reg) {                 // złap reason z eventu STA_DISCONNECTED (raz)
@@ -185,12 +222,39 @@ bool wifi_connect(const char* ssid, const char* password) {
     if (haveMatch && !exact) {
         LOGW("wifi", "connect via seen AP '%s' ch%d BSSID %02X:%02X:%02X:%02X:%02X:%02X (saved SSID byte-mismatch)",
              apSsid, apCh, apBssid[0],apBssid[1],apBssid[2],apBssid[3],apBssid[4],apBssid[5]);
-        WiFi.begin(apSsid, password, apCh, apBssid);
         connName = apSsid;
-    } else {
-        WiFi.begin(ssid, password);   // dokładna nazwa — obsługuje też UKRYTY SSID (supplicant probuje)
     }
+    auto begin_once = [&]() {
+        if (haveMatch && !exact) WiFi.begin(apSsid, password, apCh, apBssid);
+        else WiFi.begin(ssid, password);   // dokładna nazwa — obsługuje też UKRYTY SSID (supplicant probuje)
+    };
+    begin_once();
     bool ok = wifi_wait_connected(40);   // ~20s
+
+#if CONFIG_IDF_TARGET_ESP32C3
+    // C3 SuperMini z wadliwą anteną: druga próba na domyślnej mocy, potem 8,5 dBm; sukces = zapis
+    // w NVS. Złe hasło (15, 202) to nie radio — bez obniżania mocy.
+    auto bad_pass = []() { return g_last_disc_reason == 15 || g_last_disc_reason == 202; };
+    if (!ok && !txq && !bad_pass()) {
+        LOGW("wifi", "C3: retry at default tx power (reason=%u)", g_last_disc_reason);
+        WiFi.disconnect(false); delay(200);
+        begin_once();
+        ok = wifi_wait_connected(40);
+        if (!ok && !bad_pass()) {
+            LOGW("wifi", "C3: 2 failures at default tx power - retry at 8.5 dBm (antenna fault)");
+            WiFi.disconnect(false); delay(200);
+            wifi_txp_apply((int8_t)WIFI_POWER_8_5dBm);
+            begin_once();
+            ok = wifi_wait_connected(40);
+            if (ok) {
+                Preferences p; p.begin("sensmos_wifi", false); p.putChar("wifi_txp", (int8_t)WIFI_POWER_8_5dBm); p.end();
+                LOGW("wifi", "C3: connected at 8.5 dBm - saved wifi_txp");
+            } else {
+                WiFi.setTxPower(WIFI_POWER_19_5dBm);
+            }
+        }
+    }
+#endif
 
     // UKRYTY SSID z inną liczbą spacji niż user wpisał: brak widocznego dopasowania + SSID ma
     // wewnętrzne spacje → próba bez spacji (case zachowany — ukryty AP wymaga dokładnej nazwy).
